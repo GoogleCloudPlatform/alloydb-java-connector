@@ -24,6 +24,10 @@ import com.google.cloud.alloydb.v1alpha.InstanceName;
 import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.rpc.Code;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.data.LongPointData;
+import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -34,7 +38,9 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -286,6 +292,113 @@ public class ConnectorTest {
     } finally {
       raw.shutdownNow();
     }
+  }
+
+  @Test
+  public void connect_withMeterProvider_recordsToClientProvider() throws IOException {
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    SdkMeterProvider meterProvider =
+        SdkMeterProvider.builder().registerMetricReader(reader).build();
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder().withMeterProvider(meterProvider).build();
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withInstanceName(InstanceName.parse(INSTANCE_NAME))
+            .withConnectorConfig(connectorConfig)
+            .build();
+    Connector connector = newConnector(connectorConfig, mock);
+
+    Socket socket = connector.connect(config);
+    assertThat(readLine(socket)).isEqualTo(SERVER_MESSAGE);
+
+    assertThat(socket).isInstanceOf(InstrumentedSocket.class);
+    Map<String, MetricData> metrics = collectByName(reader);
+    assertThat(metrics.keySet())
+        .containsAtLeast(
+            ClientMetricRecorder.DIALS,
+            ClientMetricRecorder.DIAL_DURATION,
+            ClientMetricRecorder.OPEN_CONNECTIONS,
+            ClientMetricRecorder.BYTES_RECEIVED);
+    LongPointData dial = onlyLongPoint(metrics.get(ClientMetricRecorder.DIALS));
+    assertThat(dial.getValue()).isEqualTo(1);
+    assertThat(dial.getAttributes().get(ClientMetricRecorder.STATUS_KEY))
+        .isEqualTo(TelemetryAttributes.DIAL_SUCCESS);
+    assertThat(dial.getAttributes().get(ClientMetricRecorder.INSTANCE_ID_KEY))
+        .isEqualTo("<INSTANCE>");
+    assertThat(onlyLongPoint(metrics.get(ClientMetricRecorder.OPEN_CONNECTIONS)).getValue())
+        .isEqualTo(1);
+    assertThat(onlyLongPoint(metrics.get(ClientMetricRecorder.BYTES_RECEIVED)).getValue())
+        .isAtLeast(SERVER_MESSAGE.length());
+
+    socket.close();
+
+    assertThat(
+            onlyLongPoint(collectByName(reader).get(ClientMetricRecorder.OPEN_CONNECTIONS))
+                .getValue())
+        .isEqualTo(0);
+  }
+
+  @Test
+  public void connect_withMeterProvider_recordsFailedDial() {
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    SdkMeterProvider meterProvider =
+        SdkMeterProvider.builder().registerMetricReader(reader).build();
+    MockAlloyDBAdminGrpc mock =
+        new MockAlloyDBAdminGrpc(Code.NOT_FOUND.getNumber(), ERROR_MESSAGE_NOT_FOUND);
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder().withMeterProvider(meterProvider).build();
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withInstanceName(InstanceName.parse(INSTANCE_NAME))
+            .withConnectorConfig(connectorConfig)
+            .build();
+    Connector connector = newConnector(connectorConfig, mock);
+
+    assertThrows(TerminalException.class, () -> connector.connect(config));
+
+    Map<String, MetricData> metrics = collectByName(reader);
+    LongPointData dial = onlyLongPoint(metrics.get(ClientMetricRecorder.DIALS));
+    assertThat(dial.getAttributes().get(ClientMetricRecorder.STATUS_KEY))
+        .isEqualTo(TelemetryAttributes.DIAL_CACHE_ERROR);
+    assertThat(metrics).doesNotContainKey(ClientMetricRecorder.DIAL_DURATION);
+    assertThat(metrics).doesNotContainKey(ClientMetricRecorder.OPEN_CONNECTIONS);
+  }
+
+  @Test
+  public void close_doesNotShutDownClientProvider() throws IOException {
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    SdkMeterProvider meterProvider =
+        SdkMeterProvider.builder().registerMetricReader(reader).build();
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder().withMeterProvider(meterProvider).build();
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withInstanceName(InstanceName.parse(INSTANCE_NAME))
+            .withConnectorConfig(connectorConfig)
+            .build();
+    Connector connector = newConnector(connectorConfig, mock);
+    connector.connect(config).close();
+
+    connector.close();
+
+    // The application's provider must still be collecting after the connector is gone.
+    meterProvider.get("application").counterBuilder("app.requests").build().add(1);
+    assertThat(collectByName(reader)).containsKey("app.requests");
+  }
+
+  private static Map<String, MetricData> collectByName(InMemoryMetricReader reader) {
+    Map<String, MetricData> byName = new HashMap<>();
+    for (MetricData metric : reader.collectAllMetrics()) {
+      byName.put(metric.getName(), metric);
+    }
+    return byName;
+  }
+
+  private static LongPointData onlyLongPoint(MetricData metric) {
+    assertThat(metric.getLongSumData().getPoints()).hasSize(1);
+    return metric.getLongSumData().getPoints().iterator().next();
   }
 
   private StubConnectionInfoCache newStubConnectionInfoCache(String ipAddress) throws Exception {
