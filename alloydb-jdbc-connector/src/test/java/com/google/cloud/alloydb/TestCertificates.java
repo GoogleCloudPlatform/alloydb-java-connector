@@ -197,6 +197,34 @@ enum TestCertificates {
     return sb.toString();
   }
 
+  /** Creates a certificate with a DNS SAN only, signed by the test root CA. */
+  public X509Certificate buildDnsServerCertificate(PublicKey publicKey, String dnsName)
+      throws OperatorCreationException, CertIOException, CertificateException {
+    return buildSignedCertificate(
+        new X500Name("CN=" + dnsName),
+        publicKey,
+        ROOT_CERT_SUBJECT,
+        rootKeyPair.getPrivate(),
+        ONE_HOUR_FROM_NOW,
+        new ASN1Encodable[] {new GeneralName(GeneralName.dNSName, dnsName)});
+  }
+
+  /** Creates a certificate with both a DNS SAN and an IP SAN, signed by the test root CA. */
+  public X509Certificate buildServerCertificate(
+      PublicKey publicKey, String dnsName, String ipAddress)
+      throws OperatorCreationException, CertIOException, CertificateException {
+    return buildSignedCertificate(
+        new X500Name("CN=" + dnsName),
+        publicKey,
+        ROOT_CERT_SUBJECT,
+        rootKeyPair.getPrivate(),
+        ONE_HOUR_FROM_NOW,
+        new ASN1Encodable[] {
+          new GeneralName(GeneralName.dNSName, dnsName),
+          new GeneralName(GeneralName.iPAddress, ipAddress)
+        });
+  }
+
   /** Creates a certificate with the given subject and signed by the root CA cert. */
   private X509Certificate buildSignedCertificate(
       X500Name subject,
@@ -204,6 +232,26 @@ enum TestCertificates {
       X500Name certificateIssuer,
       PrivateKey issuerPrivateKey,
       Instant notAfter)
+      throws OperatorCreationException, CertIOException, CertificateException {
+    return buildSignedCertificate(
+        subject,
+        subjectPublicKey,
+        certificateIssuer,
+        issuerPrivateKey,
+        notAfter,
+        new ASN1Encodable[] {
+          new GeneralName(GeneralName.dNSName, DNS_NAME),
+          new GeneralName(GeneralName.iPAddress, PRIVATE_IP)
+        });
+  }
+
+  private X509Certificate buildSignedCertificate(
+      X500Name subject,
+      PublicKey subjectPublicKey,
+      X500Name certificateIssuer,
+      PrivateKey issuerPrivateKey,
+      Instant notAfter,
+      ASN1Encodable[] subjectAltNames)
       throws OperatorCreationException, CertIOException, CertificateException {
     PKCS10CertificationRequestBuilder pkcs10CertificationRequestBuilder =
         new JcaPKCS10CertificationRequestBuilder(subject, subjectPublicKey);
@@ -226,13 +274,7 @@ enum TestCertificates {
         false,
         new KeyUsage(KeyUsage.cRLSign | KeyUsage.keyCertSign | KeyUsage.digitalSignature));
     certificateBuilder.addExtension(
-        Extension.subjectAlternativeName,
-        false,
-        new DERSequence(
-            new ASN1Encodable[] {
-              new GeneralName(GeneralName.dNSName, DNS_NAME),
-              new GeneralName(GeneralName.iPAddress, PRIVATE_IP)
-            }));
+        Extension.subjectAlternativeName, false, new DERSequence(subjectAltNames));
 
     X509CertificateHolder certificateHolder = certificateBuilder.build(csrContentSigner);
     return new JcaX509CertificateConverter().getCertificate(certificateHolder);

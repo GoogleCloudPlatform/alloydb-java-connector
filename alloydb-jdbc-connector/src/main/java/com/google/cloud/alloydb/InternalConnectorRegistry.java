@@ -103,9 +103,10 @@ enum InternalConnectorRegistry implements Closeable {
 
     // Validate parameters
     Preconditions.checkArgument(
-        config.getInstanceName() != null,
-        "alloydbInstance property not set. Please specify this property in the JDBC URL or the "
-            + "connection Properties");
+        config.getInstanceName() != null || config.getDomainName() != null,
+        "alloydbInstanceName property not set and no domain name specified in the JDBC URL. "
+            + "Please specify alloydbInstanceName in connection Properties or a database "
+            + "hostname in the JDBC URL");
 
     return getConnector(config).connect(config);
   }
@@ -247,7 +248,21 @@ enum InternalConnectorRegistry implements Closeable {
         getUserAgents());
   }
 
-  private Connector getNamedConnector(String name) {
+  @VisibleForTesting
+  void register(String name, Connector connector) {
+    synchronized (shutdownGuard) {
+      if (shutdown) {
+        throw new IllegalStateException("ConnectorRegistry was shut down.");
+      }
+    }
+    if (this.namedConnectors.containsKey(name)) {
+      throw new IllegalArgumentException("Named connection " + name + " exists.");
+    }
+    this.namedConnectors.put(name, connector);
+  }
+
+  @VisibleForTesting
+  Connector getNamedConnector(String name) {
     Connector connector = namedConnectors.get(name);
     if (connector == null) {
       throw new IllegalArgumentException("Named connection " + name + " does not exist.");

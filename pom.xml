@@ -185,6 +185,11 @@
         <artifactId>google-cloud-monitoring</artifactId>
         <version>3.103.0</version>
       </dependency>
+      <dependency>
+        <groupId>dnsjava</groupId>
+        <artifactId>dnsjava</artifactId>
+        <version>3.7.0</version>
+      </dependency>
     </dependencies>
   </dependencyManagement>
 
