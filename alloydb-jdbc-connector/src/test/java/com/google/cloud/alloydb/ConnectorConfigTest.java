@@ -301,6 +301,32 @@ public class ConnectorConfigTest {
                 wantGoogleCredentials,
                 wantGoogleCredentialsPath,
                 wantQuotaProject,
-                RefreshStrategy.REFRESH_AHEAD));
+                RefreshStrategy.REFRESH_AHEAD,
+                ConnectorConfig.DEFAULT_FAILOVER_PERIOD));
+  }
+
+  @Test
+  public void testFailoverPeriod() {
+    ConnectorConfig defaultConfig = new ConnectorConfig.Builder().build();
+    assertThat(defaultConfig.getFailoverPeriod()).isEqualTo(java.time.Duration.ofSeconds(30));
+
+    ConnectorConfig zeroConfig =
+        new ConnectorConfig.Builder().withFailoverPeriod(java.time.Duration.ZERO).build();
+    assertThat(zeroConfig.getFailoverPeriod()).isEqualTo(java.time.Duration.ZERO);
+
+    ConnectorConfig nullConfig = new ConnectorConfig.Builder().withFailoverPeriod(null).build();
+    assertThat(nullConfig.getFailoverPeriod()).isEqualTo(ConnectorConfig.DEFAULT_FAILOVER_PERIOD);
+
+    ConnectorConfig customConfig =
+        new ConnectorConfig.Builder().withFailoverPeriod(java.time.Duration.ofSeconds(45)).build();
+    assertThat(customConfig.getFailoverPeriod()).isEqualTo(java.time.Duration.ofSeconds(45));
+    assertThat(customConfig).isNotEqualTo(defaultConfig);
+  }
+
+  @Test
+  public void testBuild_failsWhenFailoverPeriodIsNegative() {
+    ConnectorConfig.Builder negativeBuilder =
+        new ConnectorConfig.Builder().withFailoverPeriod(java.time.Duration.ofSeconds(-1));
+    assertThrows(IllegalStateException.class, negativeBuilder::build);
   }
 }

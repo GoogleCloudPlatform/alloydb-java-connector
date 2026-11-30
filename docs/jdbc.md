@@ -49,6 +49,29 @@ implementation group: 'com.google.cloud', name: 'alloydb-jdbc-connector', versio
 implementation group: 'org.postgresql', name: 'postgresql', version: '42.6.0'
 ```
 
+### Building an uber-jar
+
+The connector depends on [dnsjava](https://github.com/dnsjava/dnsjava), which is
+a multi-release jar. If you package your application as an uber-jar (for
+example with the Maven Shade Plugin) and run it on Java 18 or later, either
+exclude dnsjava's name-resolution service file or mark the uber-jar as
+multi-release. Otherwise every hostname lookup in the application fails with
+`java.util.ServiceConfigurationError: java.net.spi.InetAddressResolverProvider`.
+
+To exclude the service file with the Maven Shade Plugin:
+
+```xml
+<filter>
+  <artifact>dnsjava:dnsjava</artifact>
+  <excludes>
+    <exclude>META-INF/services/java.net.spi.InetAddressResolverProvider</exclude>
+  </excludes>
+</filter>
+```
+
+To mark the uber-jar as multi-release instead, add `Multi-Release: true` to its
+manifest.
+
 ### Configuring a Connection Pool
 
 We recommend using [HikariCP][] for connection pooling. To use HikariCP with
@@ -288,6 +311,40 @@ use the instance's Public IP.
 
 ```java
 config.addDataSourceProperty("alloydbIpType", "PUBLIC");
+```
+
+### Write Endpoint (DNS)
+
+You can connect using an AlloyDB write endpoint DNS name whose TXT record holds
+the target instance URI by passing the write endpoint DNS name as the host in
+the JDBC URL (without setting `alloydbInstanceName`). Write endpoint DNS names
+only resolve from within the VPC network of the cluster. If both
+`alloydbInstanceName` and a JDBC URL host are set, `alloydbInstanceName` takes
+precedence.
+
+When `alloydbInstanceName` is not set, the connector reads the host of the JDBC
+URL as a write endpoint DNS name and looks up its TXT record. A host that has no
+such record fails to connect.
+
+The connector periodically re-checks the TXT record every 30 seconds by default
+(configurable via the `alloydbFailoverPeriod` connection property in
+milliseconds — `30000` by default, `0` disables — or
+`ConnectorConfig.Builder.withFailoverPeriod(Duration)` on a named connector).
+When the TXT record points to a different instance, for example after a
+switchover or failover, the connector closes connections opened through that DNS
+name so the connection pool can reconnect to the new primary.
+
+```java
+HikariConfig config = new HikariConfig();
+
+config.setJdbcUrl(
+    String.format("jdbc:postgresql://%s/%s", writeEndpoint, System.getenv("ALLOYDB_DB")));
+config.setUsername(System.getenv("ALLOYDB_USER"));
+config.setPassword(System.getenv("ALLOYDB_PASS"));
+
+config.addDataSourceProperty("socketFactory", "com.google.cloud.alloydb.SocketFactory");
+// Optional: override the default 30000 ms (30s) DNS switchover check interval (0 disables).
+config.addDataSourceProperty("alloydbFailoverPeriod", "10000");
 ```
 
 ## Configuration Reference

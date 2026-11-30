@@ -30,6 +30,7 @@ import java.io.InputStreamReader;
 import java.net.Socket;
 import java.security.KeyPair;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -38,6 +39,8 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLException;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -78,6 +81,7 @@ public class ConnectorTest {
       connectors.clear();
       // The SSL server is shared by every test in this class, so undo any per-test configuration.
       sslServer.succeedMetadataExchange();
+      sslServer.resetServerCredentials();
     }
   }
 
@@ -355,6 +359,22 @@ public class ConnectorTest {
       ConnectionInfoCacheFactory connectionInfoCacheFactory,
       ConcurrentHashMap<InstanceName, MetricRecorder> metricRecorders,
       ListeningScheduledExecutorService executor) {
+    return newConnector(
+        config,
+        mock,
+        connectionInfoCacheFactory,
+        metricRecorders,
+        executor,
+        new DnsInstanceResolver(new DnsJavaResolver()));
+  }
+
+  private Connector newConnector(
+      ConnectorConfig config,
+      MockAlloyDBAdminGrpc mock,
+      ConnectionInfoCacheFactory connectionInfoCacheFactory,
+      ConcurrentHashMap<InstanceName, MetricRecorder> metricRecorders,
+      ListeningScheduledExecutorService executor,
+      InstanceResolver instanceResolver) {
     CredentialFactoryProvider stubCredentialFactoryProvider =
         new CredentialFactoryProvider(new StubCredentialFactory());
     CredentialFactory instanceCredentialFactory =
@@ -376,9 +396,291 @@ public class ConnectorTest {
             new ConcurrentHashMap<>(),
             accessTokenSupplier,
             USER_AGENT,
-            metricRecorders);
+            metricRecorders,
+            instanceResolver);
     connectors.add(connector);
     return connector;
+  }
+
+  @Test
+  public void connect_withDnsDomainAndDnsOnlySanCert_verifiesAgainstDnsName() throws Exception {
+    String domain = "write-ep.global.alloydb-psa.goog";
+    KeyPair dnsKeyPair = RsaKeyPairGenerator.generateKeyPair();
+    X509Certificate dnsCert =
+        TestCertificates.INSTANCE.buildDnsServerCertificate(dnsKeyPair.getPublic(), domain);
+    sslServer.setServerCredentials(dnsCert, dnsKeyPair.getPrivate());
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    InstanceName instanceName = InstanceName.parse(INSTANCE_NAME);
+    Connector connector =
+        newConnector(
+            connectorConfig,
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            new ConcurrentHashMap<>(),
+            defaultExecutor,
+            name -> instanceName);
+
+    Socket dnsSocket =
+        connector.connect(
+            new ConnectionConfig.Builder()
+                .withConnectorConfig(connectorConfig)
+                .withDomainName("Write-Ep.Global.AlloyDB-PSA.Goog.")
+                .build());
+    try {
+      assertThat(readLine(dnsSocket)).isEqualTo(SERVER_MESSAGE);
+    } finally {
+      dnsSocket.close();
+    }
+
+    // Connecting by URI skips domain verification and falls back to 127.0.0.1, which fails
+    // because dnsCert only lists the DNS domain in its SAN extension.
+    ConnectionConfig uriConfig =
+        new ConnectionConfig.Builder()
+            .withConnectorConfig(connectorConfig)
+            .withInstanceName(instanceName)
+            .build();
+    assertThrows(SSLException.class, () -> connector.connect(uriConfig));
+  }
+
+  @Test
+  public void connect_withDnsDomainAndMismatchedDnsSanWithMatchingIp_throwsSslException()
+      throws Exception {
+    String dialedDomain = "write-ep.global.alloydb-psa.goog";
+    KeyPair serverKeyPair = RsaKeyPairGenerator.generateKeyPair();
+    X509Certificate mismatchedCert =
+        TestCertificates.INSTANCE.buildServerCertificate(
+            serverKeyPair.getPublic(), "other-ep.global.alloydb-psa.goog", "127.0.0.1");
+    sslServer.setServerCredentials(mismatchedCert, serverKeyPair.getPrivate());
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    InstanceName instanceName = InstanceName.parse(INSTANCE_NAME);
+    Connector connector =
+        newConnector(
+            connectorConfig,
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            new ConcurrentHashMap<>(),
+            defaultExecutor,
+            name -> instanceName);
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withConnectorConfig(connectorConfig)
+            .withDomainName(dialedDomain)
+            .build();
+
+    assertThrows(SSLException.class, () -> connector.connect(config));
+  }
+
+  @Test
+  public void connect_whenResolverThrowsIOException_wrapsWithHostAndPropertyContext() {
+    String domain = "missing-ep.global.alloydb-psa.goog";
+    IOException resolverCause = new IOException("TXT lookup timed out");
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    Connector connector =
+        newConnector(
+            connectorConfig,
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            new ConcurrentHashMap<>(),
+            defaultExecutor,
+            name -> {
+              throw resolverCause;
+            });
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withConnectorConfig(connectorConfig)
+            .withDomainName(domain)
+            .build();
+
+    IOException ex = assertThrows(IOException.class, () -> connector.connect(config));
+    assertThat(ex).hasMessageThat().contains(domain);
+    assertThat(ex).hasMessageThat().contains("TXT lookup timed out");
+    assertThat(ex).hasMessageThat().contains(ConnectionConfig.ALLOYDB_INSTANCE_NAME);
+    assertThat(ex).hasCauseThat().isSameInstanceAs(resolverCause);
+  }
+
+  @Test
+  public void connect_sharesConnectionInfoCacheBetweenDomainAndUri() throws Exception {
+    String domain = "write-ep.global.alloydb-psa.goog";
+    KeyPair serverKeyPair = RsaKeyPairGenerator.generateKeyPair();
+    X509Certificate serverCert =
+        TestCertificates.INSTANCE.buildServerCertificate(
+            serverKeyPair.getPublic(), domain, "127.0.0.1");
+    sslServer.setServerCredentials(serverCert, serverKeyPair.getPrivate());
+    InstanceName instanceName = InstanceName.parse(INSTANCE_NAME);
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    AtomicInteger cacheCreations = new AtomicInteger();
+    ConnectionInfoCacheFactory delegateFactory =
+        new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD);
+    ConnectionInfoCacheFactory countingFactory =
+        (executor, repo, instance, clientKey, minRefreshDelayMs, refreshAhead) -> {
+          cacheCreations.incrementAndGet();
+          return delegateFactory.create(
+              executor, repo, instance, clientKey, minRefreshDelayMs, refreshAhead);
+        };
+
+    Connector connector =
+        newConnector(
+            connectorConfig,
+            mock,
+            countingFactory,
+            new ConcurrentHashMap<>(),
+            defaultExecutor,
+            name -> instanceName);
+
+    Socket domainSocket =
+        connector.connect(
+            new ConnectionConfig.Builder()
+                .withConnectorConfig(connectorConfig)
+                .withDomainName(domain)
+                .build());
+    assertThat(readLine(domainSocket)).isEqualTo(SERVER_MESSAGE);
+    domainSocket.close();
+
+    Socket uriSocket =
+        connector.connect(
+            new ConnectionConfig.Builder()
+                .withConnectorConfig(connectorConfig)
+                .withInstanceName(instanceName)
+                .build());
+    assertThat(readLine(uriSocket)).isEqualTo(SERVER_MESSAGE);
+    uriSocket.close();
+
+    assertThat(cacheCreations.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void connect_withDnsSwitchover_closesOldConnectionsOnlyWhenFailoverPeriodPositive()
+      throws Exception {
+    String domain = "write-ep.global.alloydb-psa.goog";
+    KeyPair serverKeyPair = RsaKeyPairGenerator.generateKeyPair();
+    X509Certificate serverCert =
+        TestCertificates.INSTANCE.buildDnsServerCertificate(serverKeyPair.getPublic(), domain);
+    sslServer.setServerCredentials(serverCert, serverKeyPair.getPrivate());
+    InstanceName instance1 = InstanceName.parse(INSTANCE_NAME);
+    InstanceName instance2 =
+        InstanceName.parse(
+            "projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE2>");
+    AtomicReference<InstanceName> activeInstance = new AtomicReference<>(instance1);
+
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig watchedConfig =
+        new ConnectorConfig.Builder().withFailoverPeriod(Duration.ofMillis(20)).build();
+    Connector watchedConnector =
+        newConnector(
+            watchedConfig,
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            new ConcurrentHashMap<>(),
+            defaultExecutor,
+            name -> activeInstance.get());
+
+    Socket oldSocket =
+        watchedConnector.connect(
+            new ConnectionConfig.Builder()
+                .withConnectorConfig(watchedConfig)
+                .withDomainName(domain)
+                .build());
+    assertThat(readLine(oldSocket)).isEqualTo(SERVER_MESSAGE);
+    assertThat(oldSocket.isClosed()).isFalse();
+
+    activeInstance.set(instance2);
+    waitUntilClosed(oldSocket, Duration.ofSeconds(5));
+    assertThat(oldSocket.isClosed()).isTrue();
+
+    Socket newSocket =
+        watchedConnector.connect(
+            new ConnectionConfig.Builder()
+                .withConnectorConfig(watchedConfig)
+                .withDomainName(domain)
+                .build());
+    try {
+      assertThat(readLine(newSocket)).isEqualTo(SERVER_MESSAGE);
+      assertThat(newSocket.isClosed()).isFalse();
+    } finally {
+      newSocket.close();
+    }
+
+    // Period of 0 disables watching DNS names.
+    activeInstance.set(instance1);
+    ConnectorConfig unwatchedConfig =
+        new ConnectorConfig.Builder().withFailoverPeriod(Duration.ZERO).build();
+    Connector unwatchedConnector =
+        newConnector(
+            unwatchedConfig,
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            new ConcurrentHashMap<>(),
+            defaultExecutor,
+            name -> activeInstance.get());
+    Socket unwatchedSocket =
+        unwatchedConnector.connect(
+            new ConnectionConfig.Builder()
+                .withConnectorConfig(unwatchedConfig)
+                .withDomainName(domain)
+                .build());
+    try {
+      assertThat(readLine(unwatchedSocket)).isEqualTo(SERVER_MESSAGE);
+      activeInstance.set(instance2);
+      assertThat(unwatchedSocket.isClosed()).isFalse();
+    } finally {
+      unwatchedSocket.close();
+    }
+  }
+
+  @Test
+  public void connect_whenBothInstanceNameAndDomainNameSet_prefersInstanceName()
+      throws IOException {
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    AtomicInteger resolverCalls = new AtomicInteger();
+    Connector connector =
+        newConnector(
+            connectorConfig,
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            new ConcurrentHashMap<>(),
+            defaultExecutor,
+            name -> {
+              resolverCalls.incrementAndGet();
+              throw new IllegalStateException(
+                  "Resolver should not be called when instanceName set");
+            });
+
+    Socket socket =
+        connector.connect(
+            new ConnectionConfig.Builder()
+                .withConnectorConfig(connectorConfig)
+                .withInstanceName(InstanceName.parse(INSTANCE_NAME))
+                .withDomainName("write-ep.global.alloydb-psa.goog")
+                .build());
+    try {
+      assertThat(readLine(socket)).isEqualTo(SERVER_MESSAGE);
+      assertThat(resolverCalls.get()).isEqualTo(0);
+    } finally {
+      socket.close();
+    }
+  }
+
+  @Test
+  public void connect_whenNeitherInstanceNameNorDomainNameSet_throwsIllegalArgumentException() {
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig config = new ConnectorConfig.Builder().build();
+    Connector connector = newConnector(config, mock);
+    ConnectionConfig emptyConfig =
+        new ConnectionConfig.Builder().withConnectorConfig(config).build();
+
+    assertThrows(IllegalArgumentException.class, () -> connector.connect(emptyConfig));
+  }
+
+  private static void waitUntilClosed(Socket socket, Duration timeout) throws InterruptedException {
+    long deadlineNanos = System.nanoTime() + timeout.toNanos();
+    while (!socket.isClosed() && System.nanoTime() < deadlineNanos) {
+      Thread.sleep(10);
+    }
   }
 
   private String readLine(Socket socket) throws IOException {

@@ -67,27 +67,24 @@ class ConnectionSocket {
   private final KeyPair clientConnectorKeyPair;
   private final AccessTokenSupplier accessTokenSupplier;
   private final String userAgents;
+  private final String domainName;
 
   ConnectionSocket(
       ConnectionInfo connectionInfo,
       ConnectionConfig connectionConfig,
       KeyPair clientConnectorKeyPair,
       AccessTokenSupplier accessTokenSupplier,
-      String userAgents) {
+      String userAgents,
+      String domainName) {
     this.connectionInfo = connectionInfo;
     this.connectionConfig = connectionConfig;
     this.clientConnectorKeyPair = clientConnectorKeyPair;
     this.accessTokenSupplier = accessTokenSupplier;
     this.userAgents = userAgents;
+    this.domainName = domainName;
   }
 
   Socket connect() throws IOException {
-    SSLSocket socket =
-        buildSocket(
-            connectionInfo.getCaCertificate(),
-            connectionInfo.getCertificateChain(),
-            this.clientConnectorKeyPair.getPrivate());
-
     String address;
     switch (connectionConfig.getIpType()) {
       case PUBLIC:
@@ -108,37 +105,68 @@ class ConnectionSocket {
               "Instance does not have an address matching type: %s", connectionConfig.getIpType()));
     }
 
+    String peerHost = (domainName != null && !domainName.isEmpty()) ? domainName : address;
     logger.debug(String.format("[%s] Connecting to instance.", address));
 
-    SSLParameters sslParameters = socket.getSSLParameters();
-    // Set HTTPS as the endpoint identification algorithm
-    // in order to verify the identity of the certificate as
-    // suggested at https://stackoverflow.com/a/17979954/927514
-    sslParameters.setEndpointIdentificationAlgorithm("HTTPS");
-    sslParameters.setServerNames(Collections.singletonList(new SNIHostName(address)));
-
-    socket.setSSLParameters(sslParameters);
-    socket.setKeepAlive(true);
-    socket.setTcpNoDelay(true);
-    socket.connect(new InetSocketAddress(address, SERVER_SIDE_PROXY_PORT));
-
+    Socket tcpSocket = new Socket();
     try {
-      socket.startHandshake();
-    } catch (IOException e) {
-      logger.debug("TLS handshake failed!");
+      tcpSocket.setKeepAlive(true);
+      tcpSocket.setTcpNoDelay(true);
+      tcpSocket.connect(new InetSocketAddress(address, SERVER_SIDE_PROXY_PORT));
+    } catch (IOException | RuntimeException e) {
+      closeQuietly(tcpSocket);
       throw e;
     }
 
-    // The metadata exchange must occur after the TLS connection is established
-    // to avoid leaking sensitive information.
-    metadataExchange(socket);
+    SSLSocket socket;
+    try {
+      socket =
+          buildSocket(
+              tcpSocket,
+              peerHost,
+              connectionInfo.getCaCertificate(),
+              connectionInfo.getCertificateChain(),
+              this.clientConnectorKeyPair.getPrivate());
+    } catch (RuntimeException e) {
+      closeQuietly(tcpSocket);
+      throw e;
+    }
+
+    try {
+      SSLParameters sslParameters = socket.getSSLParameters();
+      // Set HTTPS as the endpoint identification algorithm
+      // in order to verify the identity of the certificate as
+      // suggested at https://stackoverflow.com/a/17979954/927514
+      sslParameters.setEndpointIdentificationAlgorithm("HTTPS");
+      sslParameters.setServerNames(Collections.singletonList(new SNIHostName(peerHost)));
+      socket.setSSLParameters(sslParameters);
+
+      socket.startHandshake();
+      // The metadata exchange must occur after the TLS connection is established
+      // to avoid leaking sensitive information.
+      metadataExchange(socket);
+    } catch (IOException | RuntimeException e) {
+      logger.debug("TLS handshake or metadata exchange failed!", e);
+      closeQuietly(socket);
+      throw e;
+    }
 
     logger.debug(String.format("[%s] Connected to instance successfully.", address));
 
     return socket;
   }
 
+  private void closeQuietly(Socket socket) {
+    try {
+      socket.close();
+    } catch (IOException e) {
+      logger.debug("Failed to close socket after connection error.", e);
+    }
+  }
+
   private SSLSocket buildSocket(
+      Socket tcpSocket,
+      String peerHost,
       X509Certificate caCertificate,
       List<X509Certificate> certificateChain,
       PrivateKey privateKey) {
@@ -151,10 +179,13 @@ class ConnectionSocket {
       TrustManager[] trustManagers = initializeTrustManager(caCertificate);
 
       // Now, create a TLS 1.3 SSLContext initialized with the KeyManager and the TrustManager,
-      // and create the SSL Socket.
+      // and wrap the connected TCP socket in an SSLSocket.
       SSLContext sslContext = SSLContext.getInstance(TLS_1_3);
       sslContext.init(keyManagers, trustManagers, new SecureRandom());
-      return (SSLSocket) sslContext.getSocketFactory().createSocket();
+      return (SSLSocket)
+          sslContext
+              .getSocketFactory()
+              .createSocket(tcpSocket, peerHost, SERVER_SIDE_PROXY_PORT, true);
     } catch (GeneralSecurityException | IOException ex) {
       throw new RuntimeException("Unable to create an SSL Context for the instance.", ex);
     }
