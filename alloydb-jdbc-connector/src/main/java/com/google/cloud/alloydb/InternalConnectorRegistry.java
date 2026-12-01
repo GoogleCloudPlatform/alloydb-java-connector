@@ -15,6 +15,9 @@
  */
 package com.google.cloud.alloydb;
 
+import com.google.auth.Credentials;
+import com.google.auth.oauth2.GoogleCredentials;
+import com.google.auth.oauth2.UserCredentials;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.util.concurrent.ListeningScheduledExecutorService;
@@ -213,7 +216,19 @@ enum InternalConnectorRegistry implements Closeable {
     String universeDomain = config.getUniverseDomain();
     String credentialsUniverse;
     try {
-      credentialsUniverse = instanceCredentialFactory.getCredentials().getUniverseDomain();
+      GoogleCredentials creds = instanceCredentialFactory.getCredentials();
+      UniverseDomainCredentialValidator.validateCredentials(creds);
+      if (creds instanceof UserCredentials
+          && universeDomain != null
+          && !universeDomain.trim().isEmpty()
+          && !Credentials.GOOGLE_DEFAULT_UNIVERSE.equals(universeDomain.trim())) {
+        throw new IllegalStateException(
+            String.format(
+                "UserCredentials are not supported in universes other than %s (configured"
+                    + " universe_domain: %s).",
+                Credentials.GOOGLE_DEFAULT_UNIVERSE, universeDomain.trim()));
+      }
+      credentialsUniverse = creds.getUniverseDomain();
     } catch (IOException e) {
       throw new IllegalStateException("Failed to fetch the credential universe domain", e);
     }

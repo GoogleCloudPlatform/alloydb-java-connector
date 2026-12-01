@@ -53,6 +53,7 @@ class DefaultAccessTokenSupplier implements AccessTokenSupplier {
     GoogleCredentials credentials =
         credentialFactory.getCredentials().createScoped(ALLOYDB_LOGIN_SCOPE);
 
+    UniverseDomainCredentialValidator.validateAccessTokenRefreshSupported(credentials);
     try {
       credentials.refreshIfExpired();
     } catch (IllegalStateException e) {

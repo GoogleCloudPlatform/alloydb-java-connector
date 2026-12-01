@@ -220,6 +220,9 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
    * The returned exporter is safe for concurrent use by several readers.
    */
   static MetricExporter newExporter(String projectId) throws IOException {
+    AlloyDBAdminClientFactory.validateS2AUniverseDomain(
+        System.getenv(AlloyDBAdminClientFactory.GOOGLE_CLOUD_UNIVERSE_DOMAIN_ENV));
+    UniverseDomainCredentialValidator.validateDefaultCredentialsForExporter();
     MonitoredResourceDescription monitoredResourceDescription =
         new MonitoredResourceDescription(
             MONITORED_RESOURCE,

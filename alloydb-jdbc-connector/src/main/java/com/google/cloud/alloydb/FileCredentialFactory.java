@@ -17,6 +17,7 @@
 package com.google.cloud.alloydb;
 
 import com.google.auth.oauth2.GoogleCredentials;
+import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.util.Arrays;
@@ -31,8 +32,14 @@ class FileCredentialFactory implements CredentialFactory {
   @Override
   public GoogleCredentials getCredentials() {
     GoogleCredentials credentials;
+    File credentialFile = new File(path);
     try {
-      credentials = GoogleCredentials.fromStream(new FileInputStream(path));
+      UniverseDomainCredentialValidator.validateCredentialFile(credentialFile);
+      try (FileInputStream stream = new FileInputStream(credentialFile)) {
+        credentials = GoogleCredentials.fromStream(stream);
+      }
+      UniverseDomainCredentialValidator.validateCredentialFile(credentialFile, credentials);
+      UniverseDomainCredentialValidator.validateCredentials(credentials);
     } catch (IOException e) {
       throw new IllegalStateException("Unable to load GoogleCredentials from file " + path, e);
     }

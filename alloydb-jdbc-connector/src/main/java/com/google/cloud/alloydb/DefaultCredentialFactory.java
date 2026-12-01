@@ -25,7 +25,9 @@ class DefaultCredentialFactory implements CredentialFactory {
   public GoogleCredentials getCredentials() {
     GoogleCredentials credentials;
     try {
+      UniverseDomainCredentialValidator.validateDefaultCredentialsFileIfPresent();
       credentials = GoogleCredentials.getApplicationDefault();
+      UniverseDomainCredentialValidator.validateDefaultCredentials(credentials);
     } catch (IOException e) {
       throw new RuntimeException("failed to retrieve OAuth2 access token", e);
     }
