@@ -24,6 +24,10 @@ import com.google.cloud.alloydb.v1alpha.InstanceName;
 import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.rpc.Code;
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.sdk.metrics.data.LongPointData;
+import io.opentelemetry.sdk.metrics.data.MetricData;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -35,6 +39,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -285,6 +290,40 @@ public class ConnectorTest {
       counted.close();
     } finally {
       raw.shutdownNow();
+    }
+  }
+
+  @Test
+  public void connect_recordsToTheApplicationsOpenTelemetry_whenItIsRegisteredGlobally()
+      throws IOException {
+    GlobalMetricReader reader = GlobalMetricReader.register();
+    try {
+      MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+      ConnectionConfig config =
+          new ConnectionConfig.Builder()
+              .withInstanceName(InstanceName.parse(INSTANCE_NAME))
+              .build();
+      Connector connector = newConnector(config.getConnectorConfig(), mock);
+
+      Socket socket = connector.connect(config);
+      assertThat(readLine(socket)).isEqualTo(SERVER_MESSAGE);
+      socket.close();
+
+      Map<String, MetricData> metrics = reader.collectByName();
+      LongPointData dial =
+          metrics
+              .get("alloydb.connector.dial_count")
+              .getLongSumData()
+              .getPoints()
+              .iterator()
+              .next();
+      assertThat(dial.getAttributes().get(MetricRecorderFactory.INSTANCE_ID_KEY))
+          .isEqualTo("<INSTANCE>");
+      assertThat(dial.getAttributes().get(AttributeKey.stringKey(TelemetryAttributes.STATUS)))
+          .isEqualTo(TelemetryAttributes.DIAL_SUCCESS);
+      assertThat(metrics).containsKey("alloydb.connector.bytes_received_count");
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
     }
   }
 

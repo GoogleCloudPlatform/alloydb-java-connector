@@ -18,10 +18,19 @@ package com.google.cloud.alloydb;
 
 import static com.google.common.truth.Truth.assertThat;
 
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.sdk.metrics.data.LongPointData;
+import io.opentelemetry.sdk.metrics.data.MetricData;
 import java.io.IOException;
+import org.junit.After;
 import org.junit.Test;
 
 public class MetricRecorderFactoryTest {
+
+  @After
+  public void after() {
+    GlobalOpenTelemetry.resetForTest();
+  }
 
   @Test
   public void testDisabledReturnsNullRecorderWithoutBuildingAnExporter() {
@@ -59,5 +68,59 @@ public class MetricRecorderFactoryTest {
 
     assertThat(recorder).isInstanceOf(NullMetricRecorder.class);
     assertThat(recorder.isEnabled()).isFalse();
+  }
+
+  @Test
+  public void testRecordsToTheApplicationsGlobalOpenTelemetry() {
+    GlobalMetricReader reader = GlobalMetricReader.register();
+
+    MetricRecorder recorder =
+        MetricRecorderFactory.newMetricRecorder(
+            false,
+            () -> {
+              throw new AssertionError("the exporter must not be built when metrics are disabled");
+            },
+            "project",
+            "region",
+            "cluster",
+            "instance",
+            "uid");
+    recorder.recordBytesRx(5);
+
+    assertThat(recorder).isInstanceOf(OtelMetricRecorder.class);
+    MetricData bytesRx = reader.collectByName().get("alloydb.connector.bytes_received_count");
+    LongPointData point = bytesRx.getLongSumData().getPoints().iterator().next();
+    assertThat(point.getValue()).isEqualTo(5);
+    // The application's resource describes the application, so the instance is on the attributes.
+    assertThat(point.getAttributes().get(MetricRecorderFactory.PROJECT_ID_KEY))
+        .isEqualTo("project");
+    assertThat(point.getAttributes().get(MetricRecorderFactory.LOCATION_KEY)).isEqualTo("region");
+    assertThat(point.getAttributes().get(MetricRecorderFactory.CLUSTER_ID_KEY))
+        .isEqualTo("cluster");
+    assertThat(point.getAttributes().get(MetricRecorderFactory.INSTANCE_ID_KEY))
+        .isEqualTo("instance");
+  }
+
+  /**
+   * An application commonly registers OpenTelemetry after its connection pool is configured, and
+   * registration fails once anything is registered. Checking for the application's registration
+   * must never register one of its own.
+   */
+  @Test
+  public void testLeavesTheApplicationFreeToRegisterOpenTelemetryLater() {
+    MetricRecorder recorder =
+        MetricRecorderFactory.newMetricRecorder(
+            false,
+            () -> {
+              throw new AssertionError("the exporter must not be built when metrics are disabled");
+            },
+            "project",
+            "region",
+            "cluster",
+            "instance",
+            "uid");
+
+    assertThat(recorder).isInstanceOf(NullMetricRecorder.class);
+    GlobalMetricReader.register();
   }
 }

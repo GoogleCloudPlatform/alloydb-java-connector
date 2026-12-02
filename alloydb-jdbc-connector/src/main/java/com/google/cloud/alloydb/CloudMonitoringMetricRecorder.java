@@ -22,10 +22,6 @@ import com.google.cloud.opentelemetry.metric.MetricConfiguration;
 import com.google.cloud.opentelemetry.metric.MonitoredResourceDescription;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
-import io.opentelemetry.api.metrics.DoubleHistogram;
-import io.opentelemetry.api.metrics.LongCounter;
-import io.opentelemetry.api.metrics.LongUpDownCounter;
-import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.metrics.Aggregation;
 import io.opentelemetry.sdk.metrics.InstrumentType;
@@ -42,8 +38,12 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
 
-/** Records telemetry metrics using OpenTelemetry with Cloud Monitoring exporter. */
-class CloudMonitoringMetricRecorder implements MetricRecorder {
+/**
+ * Records telemetry metrics using OpenTelemetry with Cloud Monitoring exporter. The instance is
+ * identified by the meter provider's resource, so the measurements themselves carry only
+ * connector_type and the per-event attributes.
+ */
+class CloudMonitoringMetricRecorder extends OtelMetricRecorder {
 
   static final String METER_NAME = "alloydb.googleapis.com/client/connector";
   static final String MONITORED_RESOURCE = "alloydb.googleapis.com/InstanceClient";
@@ -57,16 +57,6 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
   static final String INSTANCE_ID = "instance_id";
   static final String CLIENT_UID = "client_uid";
 
-  // Metric names.
-  static final String DIAL_COUNT = "dial_count";
-  static final String DIAL_LATENCY = "dial_latencies";
-  static final String OPEN_CONNECTIONS = "open_connections";
-  static final String BYTES_SENT = "bytes_sent_count";
-  static final String BYTES_RECEIVED = "bytes_received_count";
-  static final String REFRESH_COUNT = "refresh_count";
-
-  static final String CONNECTOR_TYPE = "java";
-
   private static final long DEFAULT_EXPORT_INTERVAL_MS = 60_000;
   private static final long SHUTDOWN_TIMEOUT_SECONDS = 10;
 
@@ -74,31 +64,7 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
   // API response headers can exceed the default, causing gRPC HeaderListSizeException errors.
   private static final int MAX_INBOUND_METADATA_SIZE = 16 * 1024; // 16 KB
 
-  // AttributeKey.stringKey() allocates a fresh key on every call, so hoist the keys used on the
-  // recording paths to constants rather than rebuilding them per recording.
-  private static final AttributeKey<String> CONNECTOR_TYPE_KEY =
-      AttributeKey.stringKey(TelemetryAttributes.CONNECTOR_TYPE);
-  private static final AttributeKey<String> AUTH_TYPE_KEY =
-      AttributeKey.stringKey(TelemetryAttributes.AUTH_TYPE);
-  private static final AttributeKey<Boolean> IS_CACHE_HIT_KEY =
-      AttributeKey.booleanKey(TelemetryAttributes.IS_CACHE_HIT);
-  private static final AttributeKey<String> STATUS_KEY =
-      AttributeKey.stringKey(TelemetryAttributes.STATUS);
-  private static final AttributeKey<String> REFRESH_TYPE_KEY =
-      AttributeKey.stringKey(TelemetryAttributes.REFRESH_TYPE);
-
-  // dial_latencies and the byte counters carry only connector_type, which never varies, so the
-  // attribute set is built once here instead of on every recording.
-  private static final Attributes CONNECTOR_TYPE_ONLY =
-      Attributes.of(CONNECTOR_TYPE_KEY, CONNECTOR_TYPE);
-
   private final SdkMeterProvider meterProvider;
-  private final LongCounter dialCount;
-  private final DoubleHistogram dialLatency;
-  private final LongUpDownCounter openConnections;
-  private final LongCounter bytesTx;
-  private final LongCounter bytesRx;
-  private final LongCounter refreshCount;
 
   CloudMonitoringMetricRecorder(
       MetricExporter sharedExporter,
@@ -107,7 +73,22 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
       String cluster,
       String instance,
       String clientUid) {
+    this(newMeterProvider(sharedExporter, projectId, location, cluster, instance, clientUid));
+  }
 
+  private CloudMonitoringMetricRecorder(SdkMeterProvider meterProvider) {
+    // The Cloud Monitoring exporter adds METRIC_PREFIX to the names itself.
+    super(meterProvider.get(METER_NAME), "", Attributes.empty());
+    this.meterProvider = meterProvider;
+  }
+
+  private static SdkMeterProvider newMeterProvider(
+      MetricExporter sharedExporter,
+      String projectId,
+      String location,
+      String cluster,
+      String instance,
+      String clientUid) {
     Resource resource =
         Resource.create(
             Attributes.of(
@@ -127,90 +108,12 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
             .setInterval(Duration.ofMillis(DEFAULT_EXPORT_INTERVAL_MS))
             .build();
 
-    this.meterProvider =
-        SdkMeterProvider.builder().setResource(resource).registerMetricReader(reader).build();
-
-    Meter meter = meterProvider.get(METER_NAME);
-
-    this.dialCount = meter.counterBuilder(DIAL_COUNT).build();
-    this.dialLatency = meter.histogramBuilder(DIAL_LATENCY).build();
-    this.openConnections = meter.upDownCounterBuilder(OPEN_CONNECTIONS).build();
-    this.bytesTx = meter.counterBuilder(BYTES_SENT).build();
-    this.bytesRx = meter.counterBuilder(BYTES_RECEIVED).build();
-    this.refreshCount = meter.counterBuilder(REFRESH_COUNT).build();
-  }
-
-  @Override
-  public boolean isEnabled() {
-    return true;
+    return SdkMeterProvider.builder().setResource(resource).registerMetricReader(reader).build();
   }
 
   @Override
   public void shutdown() {
     meterProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-  }
-
-  private static Attributes dialAttributes(TelemetryAttributes attrs) {
-    return Attributes.of(
-        CONNECTOR_TYPE_KEY,
-        CONNECTOR_TYPE,
-        AUTH_TYPE_KEY,
-        TelemetryAttributes.authTypeValue(attrs.isIamAuthn()),
-        IS_CACHE_HIT_KEY,
-        attrs.isCacheHit(),
-        STATUS_KEY,
-        attrs.getDialStatus());
-  }
-
-  private static Attributes connectionAttributes(TelemetryAttributes attrs) {
-    return Attributes.of(
-        CONNECTOR_TYPE_KEY,
-        CONNECTOR_TYPE,
-        AUTH_TYPE_KEY,
-        TelemetryAttributes.authTypeValue(attrs.isIamAuthn()));
-  }
-
-  @Override
-  public void recordDialCount(TelemetryAttributes attrs) {
-    dialCount.add(1, dialAttributes(attrs));
-  }
-
-  @Override
-  public void recordDialLatency(double latencyMs) {
-    dialLatency.record(latencyMs, CONNECTOR_TYPE_ONLY);
-  }
-
-  @Override
-  public void recordOpenConnection(TelemetryAttributes attrs) {
-    openConnections.add(1, connectionAttributes(attrs));
-  }
-
-  @Override
-  public void recordClosedConnection(TelemetryAttributes attrs) {
-    openConnections.add(-1, connectionAttributes(attrs));
-  }
-
-  @Override
-  public void recordBytesRx(long count) {
-    bytesRx.add(count, CONNECTOR_TYPE_ONLY);
-  }
-
-  @Override
-  public void recordBytesTx(long count) {
-    bytesTx.add(count, CONNECTOR_TYPE_ONLY);
-  }
-
-  @Override
-  public void recordRefreshCount(TelemetryAttributes attrs) {
-    refreshCount.add(
-        1,
-        Attributes.of(
-            CONNECTOR_TYPE_KEY,
-            CONNECTOR_TYPE,
-            STATUS_KEY,
-            attrs.getRefreshStatus(),
-            REFRESH_TYPE_KEY,
-            attrs.getRefreshType()));
   }
 
   /**

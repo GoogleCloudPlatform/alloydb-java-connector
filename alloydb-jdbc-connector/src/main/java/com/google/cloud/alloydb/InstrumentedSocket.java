@@ -61,9 +61,9 @@ import org.slf4j.LoggerFactory;
  * against the Java 8 API.
  *
  * <p>Bytes are recorded as they move, from the streams below. The byte counters carry a fixed
- * attribute set that {@link CloudMonitoringMetricRecorder} builds once, so a recording is a lookup
- * of one aggregator and an atomic add to it -- cheap enough to leave on the read and write path,
- * which the Postgres driver drives through an 8KiB buffer of its own in each direction anyway.
+ * attribute set that {@link OtelMetricRecorder} builds once, so a recording is a lookup of one
+ * aggregator and an atomic add to it -- cheap enough to leave on the read and write path, which the
+ * Postgres driver drives through an 8KiB buffer of its own in each direction anyway.
  *
  * <p>A connection the application drops without ever closing it would stay counted as open for the
  * life of the process, which breaks open_connections for exactly the applications most likely to be
