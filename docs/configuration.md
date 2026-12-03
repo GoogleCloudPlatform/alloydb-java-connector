@@ -260,6 +260,12 @@ configuration using the AlloyDB API.
 | alloydbUniverseDomain  | A TPC Universe domain.                                                                                                                                                                                                    | `apis-tpczero.goog` |
 | alloydbGoogleCredentialsPath | A file path to a JSON file containing a GoogleCredentials oauth token.                                                                                                                                              | `/home/alice/secrets/my-credentials.json` |
 | alloydbRefreshStrategy | Either `refresh_ahead` where certificates are refreshed in a background thread, or `lazy` where certificates are refreshed as needed. The `lazy` strategy is best when CPU isn't always available (e.g., Cloud Run) |
+| alloydbFailoverPeriod | How often the connector re-checks DNS TXT records to close stale connections after switchover or failover, in milliseconds. Default is `30000` (30s); set to `0` to disable. | `10000` |
+
+For named connectors, `ConnectorConfig.Builder.withFailoverPeriod(Duration)`
+also configures how often the connector re-checks DNS TXT records to close stale
+connections after switchover or failover (default `30s`, `Duration.ZERO`
+disables).
 
 ### Connection Configuration Properties
 
@@ -267,5 +273,5 @@ These properties configure the connection to a specific AlloyDB instance.
 
 | JDBC Property Name |Description | Example  |
 |------------------|---------------------|---------------------|
-| alloydbInstanceName (required) | The AlloyDB Instance database server. |  `projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>` |
+| alloydbInstanceName (required unless connecting via a write endpoint DNS host in the JDBC URL) | The AlloyDB Instance database server URI. If unset, the connector resolves the DNS domain name specified as the JDBC URL host via its TXT record. | `projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>` |
 | alloydbNamedConnector | The name of the named connector created using `ConnectorRegistry.register()` | `my-configuration` |

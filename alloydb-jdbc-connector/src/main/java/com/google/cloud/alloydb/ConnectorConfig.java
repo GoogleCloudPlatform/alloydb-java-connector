@@ -18,6 +18,7 @@ package com.google.cloud.alloydb;
 
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.common.base.Objects;
+import java.time.Duration;
 import java.util.List;
 import java.util.function.Supplier;
 
@@ -26,6 +27,8 @@ import java.util.function.Supplier;
  * a AlloyDB Connector that may be used to connect to multiple AlloyDB Instances.
  */
 public class ConnectorConfig {
+
+  public static final Duration DEFAULT_FAILOVER_PERIOD = Duration.ofSeconds(30);
 
   // go into ConnectorConfig
   private final String targetPrincipal;
@@ -37,6 +40,7 @@ public class ConnectorConfig {
   private final String googleCredentialsPath;
   private final String quotaProject;
   private final RefreshStrategy refreshStrategy;
+  private final Duration failoverPeriod;
 
   private ConnectorConfig(
       String targetPrincipal,
@@ -47,7 +51,8 @@ public class ConnectorConfig {
       GoogleCredentials googleCredentials,
       String googleCredentialsPath,
       String quotaProject,
-      RefreshStrategy refreshStrategy) {
+      RefreshStrategy refreshStrategy,
+      Duration failoverPeriod) {
     this.targetPrincipal = targetPrincipal;
     this.delegates = delegates;
     this.adminServiceEndpoint = adminServiceEndpoint;
@@ -57,6 +62,7 @@ public class ConnectorConfig {
     this.googleCredentialsPath = googleCredentialsPath;
     this.quotaProject = quotaProject;
     this.refreshStrategy = refreshStrategy;
+    this.failoverPeriod = failoverPeriod;
   }
 
   @Override
@@ -76,7 +82,8 @@ public class ConnectorConfig {
         && Objects.equal(googleCredentials, that.googleCredentials)
         && Objects.equal(googleCredentialsPath, that.googleCredentialsPath)
         && Objects.equal(quotaProject, that.quotaProject)
-        && Objects.equal(refreshStrategy, that.refreshStrategy);
+        && Objects.equal(refreshStrategy, that.refreshStrategy)
+        && Objects.equal(failoverPeriod, that.failoverPeriod);
   }
 
   @Override
@@ -90,7 +97,8 @@ public class ConnectorConfig {
         googleCredentials,
         googleCredentialsPath,
         quotaProject,
-        refreshStrategy);
+        refreshStrategy,
+        failoverPeriod);
   }
 
   public String getTargetPrincipal() {
@@ -129,6 +137,10 @@ public class ConnectorConfig {
     return refreshStrategy;
   }
 
+  public Duration getFailoverPeriod() {
+    return failoverPeriod;
+  }
+
   /** The builder for the ConnectionConfig. */
   public static class Builder {
 
@@ -141,6 +153,7 @@ public class ConnectorConfig {
     private String googleCredentialsPath;
     private String quotaProject;
     private RefreshStrategy refreshStrategy;
+    private Duration failoverPeriod = DEFAULT_FAILOVER_PERIOD;
 
     public Builder withTargetPrincipal(String targetPrincipal) {
       this.targetPrincipal = targetPrincipal;
@@ -188,6 +201,16 @@ public class ConnectorConfig {
       return this;
     }
 
+    /**
+     * Configures how often the connector re-checks the TXT record of a DNS name to close
+     * connections pointing to a stale instance after failover or switchover. Defaults to 30
+     * seconds; {@link Duration#ZERO} disables watching DNS names.
+     */
+    public Builder withFailoverPeriod(Duration failoverPeriod) {
+      this.failoverPeriod = failoverPeriod;
+      return this;
+    }
+
     /** Builds a new instance of {@code ConnectionConfig}. */
     public ConnectorConfig build() {
       // validate only one GoogleCredentials configuration field set
@@ -200,6 +223,11 @@ public class ConnectorConfig {
       }
       if (googleCredentialsSupplier != null) {
         googleCredsCount++;
+      }
+      Duration resolvedFailoverPeriod =
+          failoverPeriod != null ? failoverPeriod : DEFAULT_FAILOVER_PERIOD;
+      if (resolvedFailoverPeriod.isNegative()) {
+        throw new IllegalStateException("failoverPeriod must not be negative.");
       }
       if (universeDomain != null && adminServiceEndpoint != null) {
         throw new IllegalStateException(
@@ -220,7 +248,8 @@ public class ConnectorConfig {
           googleCredentials,
           googleCredentialsPath,
           quotaProject,
-          refreshStrategy);
+          refreshStrategy,
+          resolvedFailoverPeriod);
     }
   }
 }

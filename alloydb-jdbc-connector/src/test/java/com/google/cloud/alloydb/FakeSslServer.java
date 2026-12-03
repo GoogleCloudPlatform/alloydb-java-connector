@@ -26,11 +26,15 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.KeyStore.PasswordProtection;
 import java.security.KeyStore.PrivateKeyEntry;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
+import java.security.Principal;
 import java.security.PrivateKey;
 import java.security.SecureRandom;
 import java.security.UnrecoverableKeyException;
@@ -42,11 +46,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLServerSocketFactory;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509ExtendedKeyManager;
 
 class FakeSslServer {
 
@@ -57,11 +63,34 @@ class FakeSslServer {
   private static final MetadataExchangeResponse OK_RESPONSE =
       MetadataExchangeResponse.newBuilder().setResponseCode(ResponseCode.OK).build();
   private String message;
+  private final X509ExtendedKeyManager defaultKeyManager;
+  private final SwappableKeyManager keyManager;
   private Thread thread;
+  private volatile SSLServerSocket serverSocket;
+  private volatile boolean stopped;
   private volatile MetadataExchangeResponse metadataExchangeResponse = OK_RESPONSE;
 
   FakeSslServer(String message) {
+    this(
+        message,
+        TestCertificates.INSTANCE.getServerCertificate(),
+        TestCertificates.INSTANCE.getServerKey().getPrivate());
+  }
+
+  FakeSslServer(String message, X509Certificate serverCertificate, PrivateKey serverKey) {
     this.message = message;
+    this.defaultKeyManager = buildKeyManager(serverCertificate, serverKey);
+    this.keyManager = new SwappableKeyManager(defaultKeyManager);
+  }
+
+  /** Replaces the certificate and private key served for subsequent TLS handshakes. */
+  void setServerCredentials(X509Certificate serverCertificate, PrivateKey serverKey) {
+    this.keyManager.setDelegate(buildKeyManager(serverCertificate, serverKey));
+  }
+
+  /** Restores the certificate and private key the server started with. */
+  void resetServerCredentials() {
+    this.keyManager.setDelegate(defaultKeyManager);
   }
 
   /** Makes every subsequent metadata exchange fail with the given error. */
@@ -89,20 +118,18 @@ class FakeSslServer {
                 final X509Certificate signingCaCert =
                     TestCertificates.INSTANCE.getRootCertificate();
 
-                KeyManager[] keyManagers =
-                    initializeKeyManager(
-                        new Certificate[] {TestCertificates.INSTANCE.getServerCertificate()},
-                        TestCertificates.INSTANCE.getServerKey().getPrivate());
+                KeyManager[] keyManagers = new KeyManager[] {keyManager};
                 TrustManager[] trustManagers = initializeTrustManager(signingCaCert);
 
                 SSLContext sslContext = SSLContext.getInstance(TLS_1_3);
                 sslContext.init(keyManagers, trustManagers, new SecureRandom());
                 SSLServerSocketFactory sslServerSocketFactory = sslContext.getServerSocketFactory();
                 SSLServerSocket sslServerSocket =
-                    (SSLServerSocket)
-                        sslServerSocketFactory.createServerSocket(
-                            5433, 5, InetAddress.getByName(ip));
+                    (SSLServerSocket) sslServerSocketFactory.createServerSocket();
+                sslServerSocket.setReuseAddress(true);
+                sslServerSocket.bind(new InetSocketAddress(InetAddress.getByName(ip), 5433), 5);
                 sslServerSocket.setNeedClientAuth(true);
+                this.serverSocket = sslServerSocket;
 
                 pickedPort.set(sslServerSocket.getLocalPort());
                 countDownLatch.countDown();
@@ -118,7 +145,9 @@ class FakeSslServer {
                   worker.start();
                 }
               } catch (Exception e) {
-                throw new RuntimeException(e);
+                if (!stopped) {
+                  throw new RuntimeException(e);
+                }
               }
             });
     this.thread.start();
@@ -164,7 +193,17 @@ class FakeSslServer {
   }
 
   void stop() {
-    this.thread.interrupt();
+    this.stopped = true;
+    if (this.serverSocket != null) {
+      try {
+        this.serverSocket.close();
+      } catch (IOException ignored) {
+        // Ignore close errors during test teardown.
+      }
+    }
+    if (this.thread != null) {
+      this.thread.interrupt();
+    }
   }
 
   private TrustManager[] initializeTrustManager(X509Certificate caCertificate)
@@ -199,5 +238,68 @@ class FakeSslServer {
         KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
     keyManagerFactory.init(clientAuthenticationKeyStore, new char[0] /* no password */);
     return keyManagerFactory.getKeyManagers();
+  }
+
+  private X509ExtendedKeyManager buildKeyManager(
+      X509Certificate serverCertificate, PrivateKey serverKey) {
+    try {
+      return (X509ExtendedKeyManager)
+          initializeKeyManager(new Certificate[] {serverCertificate}, serverKey)[0];
+    } catch (GeneralSecurityException | IOException e) {
+      throw new IllegalStateException("Failed to initialize test server key manager.", e);
+    }
+  }
+
+  private static final class SwappableKeyManager extends X509ExtendedKeyManager {
+
+    private volatile X509ExtendedKeyManager delegate;
+
+    SwappableKeyManager(X509ExtendedKeyManager delegate) {
+      this.delegate = delegate;
+    }
+
+    void setDelegate(X509ExtendedKeyManager delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public String[] getClientAliases(String keyType, Principal[] issuers) {
+      return delegate.getClientAliases(keyType, issuers);
+    }
+
+    @Override
+    public String chooseClientAlias(String[] keyType, Principal[] issuers, Socket socket) {
+      return delegate.chooseClientAlias(keyType, issuers, socket);
+    }
+
+    @Override
+    public String[] getServerAliases(String keyType, Principal[] issuers) {
+      return delegate.getServerAliases(keyType, issuers);
+    }
+
+    @Override
+    public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) {
+      return delegate.chooseServerAlias(keyType, issuers, socket);
+    }
+
+    @Override
+    public X509Certificate[] getCertificateChain(String alias) {
+      return delegate.getCertificateChain(alias);
+    }
+
+    @Override
+    public PrivateKey getPrivateKey(String alias) {
+      return delegate.getPrivateKey(alias);
+    }
+
+    @Override
+    public String chooseEngineClientAlias(String[] keyType, Principal[] issuers, SSLEngine engine) {
+      return delegate.chooseEngineClientAlias(keyType, issuers, engine);
+    }
+
+    @Override
+    public String chooseEngineServerAlias(String keyType, Principal[] issuers, SSLEngine engine) {
+      return delegate.chooseEngineServerAlias(keyType, issuers, engine);
+    }
   }
 }
