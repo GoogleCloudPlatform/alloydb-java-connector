@@ -41,6 +41,9 @@ public class ConnectionSocketTest {
   /** A JRE that negotiates ML-KEM natively via JEP 527, so AUTO has no gap to fill. */
   private static final int PQC_JRE = 27;
 
+  /** The last Conscrypt release before ML-KEM, and one that google-cloud-monitoring declares. */
+  private static final String PRE_PQC_CONSCRYPT = "2.5.2";
+
   @Test
   public void selectProvider_jdkUsesTheJreDefault() {
     Provider provider =
@@ -138,6 +141,68 @@ public class ConnectionSocketTest {
   }
 
   /**
+   * A Conscrypt that predates ML-KEM serves both services and handshakes without complaint, but
+   * only ever classically. Selecting it would swap TLS stacks for nothing while the INFO line
+   * announced Conscrypt, so AUTO treats it like any other Conscrypt that cannot do the job.
+   */
+  @Test
+  public void selectProvider_autoFallsBackWhenConscryptPredatesPqc() {
+    Provider provider =
+        ConnectionSocket.selectProvider(
+            TlsProvider.AUTO, new StubSslProvider("Conscrypt"), PRE_PQC_CONSCRYPT, PRE_PQC_JRE);
+
+    assertThat(provider).isNull();
+  }
+
+  @Test
+  public void selectProvider_conscryptRequiredButPredatesPqcFailsClosed() {
+    Provider conscrypt = new StubSslProvider("Conscrypt");
+
+    UserConfigException ex =
+        assertThrows(
+            UserConfigException.class,
+            () ->
+                ConnectionSocket.selectProvider(
+                    TlsProvider.CONSCRYPT, conscrypt, PRE_PQC_CONSCRYPT, PRE_PQC_JRE));
+
+    assertThat(ex).hasMessageThat().contains("cannot provide post-quantum key exchange");
+    assertThat(ex).hasMessageThat().contains("Conscrypt " + PRE_PQC_CONSCRYPT);
+    assertThat(ex).hasMessageThat().contains(ConnectionSocket.FIRST_PQC_CONSCRYPT + " or newer");
+    assertThat(ex).hasMessageThat().contains(ConnectionConfig.ALLOYDB_TLS_PROVIDER);
+  }
+
+  /** A Conscrypt that does not report its version cannot be judged too old, so it is used. */
+  @Test
+  public void selectProvider_conscryptWithAnUnknownVersionIsUsed() {
+    Provider conscrypt = new StubSslProvider("Conscrypt");
+
+    Provider provider =
+        ConnectionSocket.selectProvider(TlsProvider.CONSCRYPT, conscrypt, null, PRE_PQC_JRE);
+
+    assertThat(provider).isSameInstanceAs(conscrypt);
+  }
+
+  /** The boundary: the first release with ML-KEM is accepted, and the one before it is not. */
+  @Test
+  public void conscryptSupportsPqc_turnsOnAtTheFirstReleaseWithMlKem() {
+    assertThat(ConnectionSocket.conscryptSupportsPqc("2.5.2")).isFalse();
+    assertThat(ConnectionSocket.conscryptSupportsPqc("2.5.99")).isFalse();
+    assertThat(ConnectionSocket.conscryptSupportsPqc("1.4.2")).isFalse();
+    assertThat(ConnectionSocket.conscryptSupportsPqc("2.6.0")).isTrue();
+    assertThat(ConnectionSocket.conscryptSupportsPqc("2.6.2")).isTrue();
+    assertThat(ConnectionSocket.conscryptSupportsPqc("2.10.0")).isTrue();
+    assertThat(ConnectionSocket.conscryptSupportsPqc("3.0.0")).isTrue();
+  }
+
+  /** Unknown or unreadable versions pass, for the same reason as an unknown one above. */
+  @Test
+  public void conscryptSupportsPqc_unknownVersionsPass() {
+    assertThat(ConnectionSocket.conscryptSupportsPqc(null)).isTrue();
+    assertThat(ConnectionSocket.conscryptSupportsPqc("")).isTrue();
+    assertThat(ConnectionSocket.conscryptSupportsPqc("garbage")).isTrue();
+  }
+
+  /**
    * The gap-filling rule: AUTO exists to supply ML-KEM where the JRE cannot, so on a JRE that
    * negotiates it natively (JEP 527, JDK 27) AUTO stays on the default provider rather than
    * substituting a different TLS stack to deliver what the JRE already delivers.
@@ -153,8 +218,8 @@ public class ConnectionSocketTest {
 
   /**
    * And it must not even resolve Conscrypt there. Loading the native library is the expensive part
-   * of this feature, so a JRE that needs no help must not pay for it. The supplier throwing is how
-   * this test detects the load: a passing run never calls it.
+   * of this feature, so a JRE that needs no help must not pay for it. The suppliers throwing is how
+   * this test detects the load: a passing run never calls them.
    */
   @Test
   public void selectProvider_autoDoesNotResolveConscryptOnAJreWithItsOwnPqc() {
@@ -163,6 +228,9 @@ public class ConnectionSocketTest {
             TlsProvider.AUTO,
             () -> {
               throw new AssertionError("Conscrypt must not be resolved on a JRE with its own PQC");
+            },
+            () -> {
+              throw new AssertionError("Conscrypt's version must not be read on a PQC JRE");
             },
             PQC_JRE);
 

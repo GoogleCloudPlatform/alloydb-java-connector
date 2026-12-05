@@ -111,6 +111,24 @@ Three build configurations also prevent the library from loading:
   and 28, so [JEP 527][jep-527]'s native support will not reach native images
   until a GraalVM built on JDK 29.
 
+### Conscrypt version
+
+Post-quantum key exchange needs Conscrypt 2.6.0 or newer. The connector
+declares a new enough release, but your build's dependency management decides
+which one is resolved, and some Google Cloud libraries declare older ones
+(`google-cloud-monitoring` declares 2.5.2). A BOM or `<dependencyManagement>`
+entry that pins `org.conscrypt:conscrypt-openjdk-uber` below 2.6.0 wins over
+the connector's declaration.
+
+An older Conscrypt still loads and serves TLS 1.3, but negotiates only
+classical groups, so the connector refuses it: `AUTO` falls back to the JRE
+provider and logs a WARN once, and `CONSCRYPT` fails the connection. To see
+which version your build resolves:
+
+```
+mvn dependency:tree -Dincludes=org.conscrypt
+```
+
 ### Cost
 
 Loading Conscrypt's native library takes roughly a quarter of a second and
@@ -130,13 +148,16 @@ AlloyDB connections on the JRE's own provider.
 `JDK` and `AUTO` never fail a connection over key exchange: if post-quantum
 groups are unavailable, the handshake proceeds with classical cryptography.
 `CONSCRYPT` closes the largest gap by refusing to connect when the provider
-cannot be used, with an error naming the property.
+cannot be used, or when it is a Conscrypt release too old to offer post-quantum
+key exchange, with an error naming the property.
 
-It does not guarantee that a post-quantum group was negotiated. There is no
-JSSE API for the negotiated key exchange group yet (see [JDK-8388519][jdk-api]),
-so neither the connector nor your application can assert on it
-programmatically. If the server does not offer a hybrid group, the handshake
-still succeeds with a classical one.
+It does not guarantee that a post-quantum group was negotiated. Conscrypt
+offers classical groups alongside the hybrid one, so if the server does not
+offer a hybrid group, the handshake still succeeds with a classical one; and
+narrowing `jdk.tls.namedGroups` removes the hybrid group from the offer
+altogether. There is no JSSE API for the negotiated key exchange group yet (see
+[JDK-8388519][jdk-api]), so neither the connector nor your application can
+assert on it programmatically.
 
 ## How It Works Under the Hood
 
@@ -149,7 +170,9 @@ When initiating a secure socket, the connector reads `alloydbTlsProvider`:
    it behaves like `CONSCRYPT` below, except for the fallback.
 3. `AUTO` (before JDK 27) and `CONSCRYPT` build a Conscrypt `Provider` and request
    `SSLContext.getInstance("TLSv1.3", provider)` from it, so BoringSSL
-   establishes the database mTLS connection. `AUTO` falls back to the default
+   establishes the database mTLS connection. Conscrypt is unusable when its
+   native library does not load, when it lacks a service the connection needs,
+   or when it is older than 2.6.0. `AUTO` falls back to the default
    provider when Conscrypt is unusable, logging once that it did; `CONSCRYPT`
    raises a `UserConfigException` instead. Like any user configuration error it
    is reported as such and does not trigger a connection info refresh, because
@@ -162,8 +185,9 @@ The trust manager comes from the same provider as the `SSLContext`; the two
 cannot be mixed. Hostname verification is unaffected: Conscrypt runs its own
 RFC 2818 verification against the SNI name the connector sets, and rejects a
 server certificate that does not match the instance address.
-`ConnectionSocketConscryptTest` covers that, and covers a handshake restricted
-to `X25519MLKEM768`.
+`ConnectionSocketConscryptTest` covers that. It also covers that a connection
+offers `X25519MLKEM768` by default, and that a handshake restricted to it
+completes.
 
 Conscrypt honors the `jdk.tls.namedGroups` system property. Narrowing it to
 classical groups disables post-quantum key exchange for AlloyDB connections as
@@ -249,8 +273,11 @@ If the group is classical (`x25519`, `secp256r1`, etc.), check, in order:
    Conscrypt for the connection you care about -- the INFO line alone only means
    some connection in the process requested it. If the `AUTO` fallback line
    appears instead, see [Platform support](#platform-support).
-3. `jdk.tls.namedGroups` has not been narrowed to exclude the hybrid groups.
-4. The server offers a hybrid group. Both peers must support one.
+3. No WARN reports that Conscrypt cannot provide post-quantum key exchange.
+   That means your build resolved a Conscrypt older than 2.6.0; see
+   [Conscrypt version](#conscrypt-version).
+4. `jdk.tls.namedGroups` has not been narrowed to exclude the hybrid groups.
+5. The server offers a hybrid group. Both peers must support one.
 
 [jep-527]: https://openjdk.org/jeps/527
 [jep-496]: https://openjdk.org/jeps/496

@@ -313,8 +313,9 @@ The property accepts:
 
 Under `JDK` and `AUTO`, connections still succeed using classical cryptography
 when post-quantum key exchange is unavailable. `CONSCRYPT` is the one value that
-does not fall back: it fails the connection instead, so that a classical
-handshake is never served silently.
+does not fall back: when Conscrypt cannot offer post-quantum key exchange, it
+fails the connection instead. It does not guarantee the outcome: a server
+without a hybrid group still negotiates a classical one.
 
 The default is `JDK` so that moving AlloyDB connections onto a different TLS
 implementation is always a deliberate choice. Opting in is always explicit.

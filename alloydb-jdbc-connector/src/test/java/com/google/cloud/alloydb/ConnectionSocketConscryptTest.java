@@ -17,12 +17,18 @@
 package com.google.cloud.alloydb;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeFalse;
 
+import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.security.KeyStore;
 import java.security.KeyStore.PasswordProtection;
 import java.security.KeyStore.PrivateKeyEntry;
@@ -30,7 +36,9 @@ import java.security.Provider;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -56,17 +64,22 @@ import org.junit.Test;
  * JRE's default provider, and relies on {@code setEndpointIdentificationAlgorithm("HTTPS")} to
  * verify the server's identity: a certificate that does not match the name being connected to must
  * fail the handshake. And the point of selecting Conscrypt at all is post-quantum key exchange, so
- * one test pins the client to the hybrid group and proves a handshake still completes.
+ * one test proves a connection offers the hybrid group by default, and another pins the client to
+ * it and proves a handshake still completes.
  */
 public class ConnectionSocketConscryptTest {
 
   private static final byte[] LOOPBACK = new byte[] {127, 0, 0, 1};
   private static final String LOOPBACK_ADDRESS = "127.0.0.1";
   private static final String HYBRID_GROUP = "X25519MLKEM768";
+  // HYBRID_GROUP's code point in the IANA TLS Supported Groups registry, as it appears on the wire.
+  private static final int HYBRID_GROUP_ID = 0x11EC;
 
   // JEP 527 ships ML-KEM in SunJSSE from JDK 27 on, so from there the JRE's provider is no longer
   // a peer that lacks the hybrid group.
   private static final boolean JRE_PROVIDER_HAS_ML_KEM = specificationVersion() >= 27;
+
+  private static final int IO_TIMEOUT_MS = 10000;
 
   private Provider conscrypt;
   private TlsServer server;
@@ -187,6 +200,50 @@ public class ConnectionSocketConscryptTest {
   }
 
   /**
+   * The offer a connection actually makes. {@link #postQuantumGroupIsNegotiated} pins the client to
+   * {@link #HYBRID_GROUP}, which the connector itself never does, so it proves only that Conscrypt
+   * can negotiate the group. Connections rely on Conscrypt offering it by default: were an upgrade
+   * to drop it from the default list, every other test here would still pass while connections fell
+   * back to a classical handshake.
+   *
+   * <p>Read off the wire, because no API reports the groups a provider offers. The key share is
+   * asserted as well as the group list, because docs/pqc.md tells readers to recognize a
+   * post-quantum ClientHello by the size of that share.
+   */
+  @Test
+  public void clientHelloOffersTheHybridGroupByDefault() throws Exception {
+    try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByAddress(LOOPBACK))) {
+      listener.setSoTimeout(IO_TIMEOUT_MS);
+      SSLSocket socket = clientSocket(listener.getLocalPort(), TlsProvider.CONSCRYPT, null);
+      Thread handshake =
+          new Thread(
+              () -> {
+                try {
+                  socket.startHandshake();
+                } catch (IOException e) {
+                  // The listener hangs up once it has read the ClientHello.
+                }
+              });
+      handshake.setDaemon(true);
+      handshake.start();
+
+      ClientHello hello;
+      try (Socket peer = listener.accept()) {
+        peer.setSoTimeout(IO_TIMEOUT_MS);
+        hello = ClientHello.read(peer.getInputStream());
+      }
+      socket.close();
+
+      assertWithMessage("supported_groups code points (%s is %s)", HYBRID_GROUP, HYBRID_GROUP_ID)
+          .that(hello.supportedGroups)
+          .contains(HYBRID_GROUP_ID);
+      assertWithMessage("key_share code points (%s is %s)", HYBRID_GROUP, HYBRID_GROUP_ID)
+          .that(hello.keyShareGroups)
+          .contains(HYBRID_GROUP_ID);
+    }
+  }
+
+  /**
    * The reason this provider is offered at all: a post-quantum key exchange group can actually be
    * negotiated, on a JDK whose own provider has no ML-KEM.
    *
@@ -241,8 +298,13 @@ public class ConnectionSocketConscryptTest {
    * SSLContext, a trust manager from that same provider, HTTPS endpoint identification and the
    * target address as the SNI name.
    */
-  @SuppressWarnings("AddressSelection")
   private SSLSocket clientSocket(TlsServer target, TlsProvider tlsProvider, String namedGroup)
+      throws Exception {
+    return clientSocket(target.getPort(), tlsProvider, namedGroup);
+  }
+
+  @SuppressWarnings("AddressSelection")
+  private SSLSocket clientSocket(int port, TlsProvider tlsProvider, String namedGroup)
       throws Exception {
     Provider provider = ConnectionSocket.selectProvider(tlsProvider);
     SSLContext sslContext =
@@ -263,7 +325,7 @@ public class ConnectionSocketConscryptTest {
       // reset the restriction to the default group list.
       Conscrypt.setNamedGroups(socket, new String[] {namedGroup});
     }
-    socket.connect(new InetSocketAddress(LOOPBACK_ADDRESS, target.getPort()));
+    socket.connect(new InetSocketAddress(LOOPBACK_ADDRESS, port));
 
     return socket;
   }
@@ -290,6 +352,62 @@ public class ConnectionSocketConscryptTest {
             : TrustManagerFactory.getInstance("PKIX", provider);
     trustManagerFactory.init(trustedKeyStore);
     return trustManagerFactory.getTrustManagers();
+  }
+
+  /** The key exchange groups a TLS ClientHello offers, parsed from the first record on the wire. */
+  private static class ClientHello {
+
+    private static final int HANDSHAKE_RECORD = 22;
+    private static final int CLIENT_HELLO = 1;
+    private static final int SUPPORTED_GROUPS = 10;
+    private static final int KEY_SHARE = 51;
+
+    final List<Integer> supportedGroups = new ArrayList<>();
+    final List<Integer> keyShareGroups = new ArrayList<>();
+
+    static ClientHello read(InputStream stream) throws IOException {
+      DataInputStream in = new DataInputStream(stream);
+      assertThat(in.readUnsignedByte()).isEqualTo(HANDSHAKE_RECORD);
+      in.readUnsignedShort(); // legacy_record_version
+      byte[] record = new byte[in.readUnsignedShort()];
+      in.readFully(record);
+
+      ByteBuffer hello = ByteBuffer.wrap(record);
+      assertThat(hello.get() & 0xff).isEqualTo(CLIENT_HELLO);
+      skip(hello, 3 + 2 + 32); // handshake length, legacy_version, random
+      skip(hello, hello.get() & 0xff); // legacy_session_id
+      skip(hello, hello.getShort() & 0xffff); // cipher_suites
+      skip(hello, hello.get() & 0xff); // legacy_compression_methods
+
+      ClientHello result = new ClientHello();
+      int extensionsLength = hello.getShort() & 0xffff;
+      int extensionsEnd = hello.position() + extensionsLength;
+      while (hello.position() < extensionsEnd) {
+        int type = hello.getShort() & 0xffff;
+        int length = hello.getShort() & 0xffff;
+        int next = hello.position() + length;
+        if (type == SUPPORTED_GROUPS) {
+          int listLength = hello.getShort() & 0xffff;
+          int listEnd = hello.position() + listLength;
+          while (hello.position() < listEnd) {
+            result.supportedGroups.add(hello.getShort() & 0xffff);
+          }
+        } else if (type == KEY_SHARE) {
+          int sharesLength = hello.getShort() & 0xffff;
+          int sharesEnd = hello.position() + sharesLength;
+          while (hello.position() < sharesEnd) {
+            result.keyShareGroups.add(hello.getShort() & 0xffff);
+            skip(hello, hello.getShort() & 0xffff); // key_exchange
+          }
+        }
+        hello.position(next);
+      }
+      return result;
+    }
+
+    private static void skip(ByteBuffer buffer, int bytes) {
+      buffer.position(buffer.position() + bytes);
+    }
   }
 
   /**
