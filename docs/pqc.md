@@ -111,6 +111,31 @@ Three build configurations also prevent the library from loading:
   and 28, so [JEP 527][jep-527]'s native support will not reach native images
   until a GraalVM built on JDK 29.
 
+### Native access
+
+From JDK 24, loading a native library from the class path prints a warning
+([JEP 472][jep-472]):
+
+```
+WARNING: A restricted method in java.lang.System has been called
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+```
+
+The JVM prints it once, for whichever library loads first, so it may name
+another dependency, such as gRPC's Netty transport, rather than Conscrypt.
+The warning is harmless today, but a future JDK will refuse the load instead.
+Netty can run without its native library; Conscrypt cannot, and `AUTO` would
+then fall back to a classical handshake while `CONSCRYPT` fails the connection.
+Applications that rely on Conscrypt should launch with:
+
+```
+--enable-native-access=ALL-UNNAMED
+```
+
+On JDK 27 and later `AUTO` does not load Conscrypt at all, so only `CONSCRYPT`
+is affected there.
+
 ### Conscrypt version
 
 Post-quantum key exchange needs Conscrypt 2.6.0 or newer. The connector
@@ -286,5 +311,6 @@ If the group is classical (`x25519`, `secp256r1`, etc.), check, in order:
 
 [jep-527]: https://openjdk.org/jeps/527
 [jep-496]: https://openjdk.org/jeps/496
+[jep-472]: https://openjdk.org/jeps/472
 [jdk-api]: https://bugs.openjdk.org/browse/JDK-8388519
 [conscrypt]: https://github.com/google/conscrypt
