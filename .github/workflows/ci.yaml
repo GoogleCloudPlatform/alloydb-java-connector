@@ -40,7 +40,11 @@ jobs:
       matrix:
         # We match the official policy:
         # https://cloud.google.com/java/docs/supported-java-versions
-        java: [8, 11, 17, 21, 25]
+        # 27 is not an LTS release, but it is the first JDK whose own TLS
+        # stack negotiates post-quantum key exchange (JEP 527), and the
+        # connector's TLS provider selection and Conscrypt path behave
+        # differently from it on. See docs/pqc.md.
+        java: [8, 11, 17, 21, 25, 27]
     steps:
     - name: Checkout code
       uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
