@@ -28,11 +28,14 @@ import io.opentelemetry.api.metrics.LongUpDownCounter;
 import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.metrics.Aggregation;
+import io.opentelemetry.sdk.metrics.InstrumentSelector;
 import io.opentelemetry.sdk.metrics.InstrumentType;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.View;
 import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
+import io.opentelemetry.sdk.metrics.export.MetricReader;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
 import io.opentelemetry.sdk.resources.Resource;
 import java.io.IOException;
@@ -66,6 +69,12 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
   static final String REFRESH_COUNT = "refresh_count";
 
   static final String CONNECTOR_TYPE = "java";
+
+  // The meter the OpenTelemetry SDK records its own telemetry on, such as
+  // otel.sdk.metric_reader.collection.duration. The SDK records it into every SdkMeterProvider
+  // with a PeriodicMetricReader, so without a view it would reach Cloud Monitoring under the
+  // connector's prefix, which rejects the whole export with PERMISSION_DENIED.
+  static final String OTEL_SDK_METER_NAME = "io.opentelemetry.sdk.metrics";
 
   private static final long DEFAULT_EXPORT_INTERVAL_MS = 60_000;
   private static final long SHUTDOWN_TIMEOUT_SECONDS = 10;
@@ -127,8 +136,7 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
             .setInterval(Duration.ofMillis(DEFAULT_EXPORT_INTERVAL_MS))
             .build();
 
-    this.meterProvider =
-        SdkMeterProvider.builder().setResource(resource).registerMetricReader(reader).build();
+    this.meterProvider = newMeterProvider(resource, reader);
 
     Meter meter = meterProvider.get(METER_NAME);
 
@@ -138,6 +146,21 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
     this.bytesTx = meter.counterBuilder(BYTES_SENT).build();
     this.bytesRx = meter.counterBuilder(BYTES_RECEIVED).build();
     this.refreshCount = meter.counterBuilder(REFRESH_COUNT).build();
+  }
+
+  /**
+   * Builds a meter provider for one instance. It drops the SDK's own telemetry with a view rather
+   * than filtering at export, so those instruments are never aggregated or collected. Visible for
+   * testing.
+   */
+  static SdkMeterProvider newMeterProvider(Resource resource, MetricReader reader) {
+    return SdkMeterProvider.builder()
+        .setResource(resource)
+        .registerMetricReader(reader)
+        .registerView(
+            InstrumentSelector.builder().setMeterName(OTEL_SDK_METER_NAME).build(),
+            View.builder().setAggregation(Aggregation.drop()).build())
+        .build();
   }
 
   @Override
