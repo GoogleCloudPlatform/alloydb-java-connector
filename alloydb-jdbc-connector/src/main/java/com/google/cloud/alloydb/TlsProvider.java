@@ -35,10 +35,10 @@ enum TlsProvider {
    * runtimes move to JDK 27.
    *
    * <p>Where neither can supply it -- an older JRE on a platform Conscrypt does not publish a
-   * native library for -- the connection is served by the JRE's provider with a classical
-   * handshake, and the connector logs that once. Use this rather than {@link #CONSCRYPT} for an
-   * artifact that has to run on those platforms, where a classical handshake is preferable to a
-   * failed connection.
+   * native library for, or with a Conscrypt on the classpath that predates post-quantum key
+   * exchange -- the connection is served by the JRE's provider with a classical handshake, and the
+   * connector logs that once. Use this rather than {@link #CONSCRYPT} for an artifact that has to
+   * run on those platforms, where a classical handshake is preferable to a failed connection.
    */
   AUTO,
 
@@ -50,12 +50,18 @@ enum TlsProvider {
 
   /**
    * Require Conscrypt. Connections fail rather than silently falling back to the JRE default when
-   * Conscrypt's native library cannot be loaded on this platform.
+   * Conscrypt's native library cannot be loaded on this platform, or when the Conscrypt on the
+   * classpath predates post-quantum key exchange.
    *
    * <p>Unlike {@link #AUTO} this names an implementation rather than an outcome, so it is honored
    * on every JRE, including those that could negotiate ML-KEM themselves. That makes it the way to
-   * exercise Conscrypt deliberately -- the connector's own integration tests use it -- and the way
-   * to guarantee a post-quantum handshake or no connection at all.
+   * exercise Conscrypt deliberately -- the connector's own integration tests use it -- and the
+   * closest the connector comes to requiring post-quantum key exchange: connections fail rather
+   * than use a Conscrypt that cannot offer it.
+   *
+   * <p>It does not guarantee the outcome. Conscrypt offers classical groups alongside the hybrid
+   * one, so a server without ML-KEM still completes a classical handshake, and a JVM whose {@code
+   * jdk.tls.namedGroups} excludes the hybrid group never offers it.
    */
   CONSCRYPT
 }

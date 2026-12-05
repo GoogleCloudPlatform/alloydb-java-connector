@@ -84,6 +84,10 @@ class ConnectionSocket {
   private static final int FIRST_PQC_JRE = 27;
   private static final int JRE_VERSION = jreVersion();
 
+  // The first Conscrypt release that offers X25519MLKEM768. Earlier releases load and serve TLS 1.3
+  // without complaint, but only ever negotiate a classical group.
+  @VisibleForTesting static final String FIRST_PQC_CONSCRYPT = "2.6.0";
+
   private final ConnectionInfo connectionInfo;
   private final ConnectionConfig connectionConfig;
   private final KeyPair clientConnectorKeyPair;
@@ -222,22 +226,36 @@ class ConnectionSocket {
    */
   @VisibleForTesting
   static Provider selectProvider(TlsProvider tlsProvider) {
-    return selectProvider(tlsProvider, ConnectionSocket::conscryptProvider, JRE_VERSION);
+    return selectProvider(
+        tlsProvider,
+        ConnectionSocket::conscryptProvider,
+        ConnectionSocket::conscryptVersion,
+        JRE_VERSION);
   }
 
   @VisibleForTesting
   static Provider selectProvider(TlsProvider tlsProvider, Provider conscrypt, int jreVersion) {
-    return selectProvider(tlsProvider, () -> conscrypt, jreVersion);
+    return selectProvider(tlsProvider, conscrypt, FIRST_PQC_CONSCRYPT, jreVersion);
+  }
+
+  @VisibleForTesting
+  static Provider selectProvider(
+      TlsProvider tlsProvider, Provider conscrypt, String conscryptVersion, int jreVersion) {
+    return selectProvider(tlsProvider, () -> conscrypt, () -> conscryptVersion, jreVersion);
   }
 
   /**
    * The provider decision. Conscrypt arrives as a supplier because resolving it loads a native
    * library: nothing below calls {@code get()} until a connection is known to want it, so a {@code
-   * JDK} connection -- or an {@code AUTO} one on a JRE that needs no help -- never loads it.
+   * JDK} connection -- or an {@code AUTO} one on a JRE that needs no help -- never loads it. Its
+   * version arrives the same way, and is read only once Conscrypt has loaded.
    */
   @VisibleForTesting
   static Provider selectProvider(
-      TlsProvider tlsProvider, Supplier<Provider> conscryptSupplier, int jreVersion) {
+      TlsProvider tlsProvider,
+      Supplier<Provider> conscryptSupplier,
+      Supplier<String> conscryptVersionSupplier,
+      int jreVersion) {
     if (tlsProvider == TlsProvider.JDK) {
       return null;
     }
@@ -290,7 +308,7 @@ class ConnectionSocket {
       return null;
     }
 
-    String missing = missingService(conscrypt);
+    String missing = missingCapability(conscrypt, conscryptVersionSupplier.get());
     if (missing != null) {
       if (required) {
         throw new UserConfigException(
@@ -361,7 +379,7 @@ class ConnectionSocket {
   }
 
   /**
-   * Describes the first service a connection needs that this provider does not offer, or returns
+   * Describes the first thing a connection needs that this Conscrypt does not offer, or returns
    * {@code null} when it can serve one.
    *
    * <p>Both services are checked, not just the {@link SSLContext}. {@link #initializeTrustManager}
@@ -369,15 +387,55 @@ class ConnectionSocket {
    * served one but not the other would fail {@link #buildSocket} with a bare {@code
    * RuntimeException} -- so {@code AUTO} would fail every connection instead of falling back, and
    * {@link Connector} would classify it as neither a user error nor a refresh-worthy one.
+   *
+   * <p>The version is checked because post-quantum key exchange is the only reason to select
+   * Conscrypt, and a release before {@value #FIRST_PQC_CONSCRYPT} serves both services while
+   * negotiating only classical groups. The connector pins a release new enough, but an
+   * application's own dependency management can still resolve an older one: google-cloud-monitoring
+   * declares 2.5.2. Without this check that Conscrypt would be used as if it worked, with the INFO
+   * line announcing it, and nothing would report that the handshakes it served were classical.
    */
-  private static String missingService(Provider provider) {
+  private static String missingCapability(Provider provider, String conscryptVersion) {
     if (provider.getService("SSLContext", TLS_1_3) == null) {
       return String.format("a %s SSLContext", TLS_1_3);
     }
     if (provider.getService("TrustManagerFactory", PKIX) == null) {
       return String.format("a %s TrustManagerFactory", PKIX);
     }
+    if (!conscryptSupportsPqc(conscryptVersion)) {
+      return String.format(
+          "post-quantum key exchange: Conscrypt %s is on the classpath, and %s or newer is "
+              + "required",
+          conscryptVersion, FIRST_PQC_CONSCRYPT);
+    }
     return null;
+  }
+
+  /**
+   * Whether a Conscrypt release, as {@code major.minor.patch}, offers post-quantum key exchange.
+   *
+   * <p>A version that is missing or unreadable passes. Conscrypt reports {@code null} when its
+   * {@code conscrypt.properties} resource has been dropped, as some uber jar builds do, and a
+   * release that cannot be identified cannot be judged too old. Refusing it would fail {@code
+   * CONSCRYPT} deployments that work, in exchange for catching a downgrade nobody can see.
+   */
+  @VisibleForTesting
+  static boolean conscryptSupportsPqc(String version) {
+    if (version == null) {
+      return true;
+    }
+    String[] parts = version.split("\\.", -1);
+    String[] required = FIRST_PQC_CONSCRYPT.split("\\.", -1);
+    try {
+      int major = Integer.parseInt(parts[0]);
+      int minor = parts.length > 1 ? Integer.parseInt(parts[1]) : 0;
+      int requiredMajor = Integer.parseInt(required[0]);
+      int requiredMinor = Integer.parseInt(required[1]);
+      return major > requiredMajor || (major == requiredMajor && minor >= requiredMinor);
+    } catch (NumberFormatException e) {
+      logger.debug("Could not parse Conscrypt version '{}'.", version);
+      return true;
+    }
   }
 
   private static SSLContext sslContextInstance(Provider provider) throws NoSuchAlgorithmException {
@@ -389,6 +447,15 @@ class ConnectionSocket {
   /** Returns Conscrypt's provider, or {@code null} when it cannot be used on this platform. */
   private static Provider conscryptProvider() {
     return ConscryptHolder.PROVIDER;
+  }
+
+  /**
+   * Returns the version of the Conscrypt on the classpath as {@code major.minor.patch}, or {@code
+   * null} when it does not report one. Only called once {@link #conscryptProvider} has returned a
+   * provider.
+   */
+  private static String conscryptVersion() {
+    return ConscryptHolder.VERSION;
   }
 
   /**
@@ -404,8 +471,18 @@ class ConnectionSocket {
   private static final class ConscryptHolder {
 
     static final Provider PROVIDER = newConscryptProvider();
+    static final String VERSION = PROVIDER == null ? null : readConscryptVersion();
 
     private ConscryptHolder() {}
+  }
+
+  private static String readConscryptVersion() {
+    Conscrypt.Version version = Conscrypt.version();
+    if (version == null) {
+      logger.debug("Conscrypt does not report its version.");
+      return null;
+    }
+    return version.major() + "." + version.minor() + "." + version.patch();
   }
 
   private static Provider newConscryptProvider() {
