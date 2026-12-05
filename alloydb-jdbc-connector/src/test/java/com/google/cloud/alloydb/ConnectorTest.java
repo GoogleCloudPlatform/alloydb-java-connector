@@ -89,10 +89,12 @@ public class ConnectorTest {
   }
 
   /**
-   * End-to-end coverage of the Conscrypt path: a Conscrypt SSLContext, a Conscrypt trust manager, a
-   * key manager from the default provider, SNI, HTTPS endpoint identification and the metadata
-   * exchange all have to work together. See ConnectionSocketConscryptTest for the certificate
-   * identity checks and the post-quantum group.
+   * End-to-end coverage of the Conscrypt path: a Conscrypt SSLContext, a Conscrypt trust manager,
+   * the connector's own ClientCertificateKeyManager, SNI, HTTPS endpoint identification and the
+   * metadata exchange all have to work together. The server requires a client certificate signed
+   * with SHA256withRSA, which on JDK 27 and later the JRE's key manager would decline to present
+   * under Conscrypt. See ConnectionSocketConscryptTest for the certificate identity checks and the
+   * post-quantum group.
    */
   @Test
   public void create_successfulPrivateConnection_withConscrypt() throws IOException {
