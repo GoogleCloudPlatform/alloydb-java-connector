@@ -182,7 +182,12 @@ The provider is built once per JVM and reused, because a `Provider` instance is
 not global state that an application can change underneath the connector.
 
 The trust manager comes from the same provider as the `SSLContext`; the two
-cannot be mixed. Hostname verification is unaffected: Conscrypt runs its own
+cannot be mixed. The key manager is the connector's own, presenting its one
+client certificate whenever the server asks for its key type. The JRE's
+`SunX509` key manager cannot be used under Conscrypt from JDK 27 on: it filters
+certificates by the signature algorithms Conscrypt reports for the server,
+which omit those valid only on certificates, and so declines to send a client
+certificate signed with `SHA256withRSA`. Hostname verification is unaffected: Conscrypt runs its own
 RFC 2818 verification against the SNI name the connector sets, and rejects a
 server certificate that does not match the instance address.
 `ConnectionSocketConscryptTest` covers that. It also covers that a connection

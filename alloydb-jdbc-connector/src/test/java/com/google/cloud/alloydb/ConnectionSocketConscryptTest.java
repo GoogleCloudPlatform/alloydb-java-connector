@@ -60,12 +60,12 @@ import org.junit.Test;
  * Exercises the Conscrypt code path with the real provider and a real TLS 1.3 handshake.
  *
  * <p>Two things here are security critical and so are tested rather than assumed. The connector
- * pairs a Conscrypt {@link SSLContext} with a Conscrypt trust manager and a key manager from the
- * JRE's default provider, and relies on {@code setEndpointIdentificationAlgorithm("HTTPS")} to
- * verify the server's identity: a certificate that does not match the name being connected to must
- * fail the handshake. And the point of selecting Conscrypt at all is post-quantum key exchange, so
- * one test proves a connection offers the hybrid group by default, and another pins the client to
- * it and proves a handshake still completes.
+ * pairs a Conscrypt {@link SSLContext} with a Conscrypt trust manager and its own {@link
+ * ClientCertificateKeyManager}, and relies on {@code setEndpointIdentificationAlgorithm("HTTPS")}
+ * to verify the server's identity: a certificate that does not match the name being connected to
+ * must fail the handshake. And the point of selecting Conscrypt at all is post-quantum key
+ * exchange, so one test proves a connection offers the hybrid group by default, and another pins
+ * the client to it and proves a handshake still completes.
  */
 public class ConnectionSocketConscryptTest {
 

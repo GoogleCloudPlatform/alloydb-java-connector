@@ -192,7 +192,11 @@ class ConnectionSocket {
 
       // First initialize a KeyManager with the ephemeral certificate
       // (including the chain of trust to the root CA cert) and the connector's private key.
-      KeyManager[] keyManagers = initializeKeyManager(certificateChain, privateKey);
+      // Conscrypt gets one that does not depend on the JRE's -- see ClientCertificateKeyManager.
+      KeyManager[] keyManagers =
+          provider == null
+              ? initializeKeyManager(certificateChain, privateKey)
+              : new KeyManager[] {new ClientCertificateKeyManager(certificateChain, privateKey)};
 
       // Next, initialize a TrustManager with the root CA certificate.
       TrustManager[] trustManagers = initializeTrustManager(caCertificate, provider);
