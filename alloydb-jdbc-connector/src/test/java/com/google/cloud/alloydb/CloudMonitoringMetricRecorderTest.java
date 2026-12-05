@@ -21,11 +21,17 @@ import static com.google.common.truth.Truth.assertThat;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.metrics.Aggregation;
 import io.opentelemetry.sdk.metrics.InstrumentType;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
+import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
+import io.opentelemetry.sdk.resources.Resource;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
@@ -68,8 +74,40 @@ public class CloudMonitoringMetricRecorderTest {
         .isEqualTo(delegate.getDefaultAggregation(InstrumentType.HISTOGRAM));
   }
 
+  /**
+   * The SDK records its own otel.sdk.* metrics into every meter provider with a periodic reader.
+   * Cloud Monitoring rejects them under the connector's prefix, failing the whole export, so they
+   * must never reach the exporter.
+   */
+  @Test
+  public void testMeterProviderDropsSdkSelfTelemetry() {
+    CountingExporter exporter = new CountingExporter();
+    PeriodicMetricReader reader = PeriodicMetricReader.builder(exporter).build();
+    SdkMeterProvider meterProvider =
+        CloudMonitoringMetricRecorder.newMeterProvider(Resource.empty(), reader);
+    try {
+      meterProvider
+          .get(CloudMonitoringMetricRecorder.METER_NAME)
+          .counterBuilder(CloudMonitoringMetricRecorder.DIAL_COUNT)
+          .build()
+          .add(1);
+
+      // The SDK records a collection's duration after that collection, so it would first show up
+      // in the second export.
+      meterProvider.forceFlush().join(10, TimeUnit.SECONDS);
+      meterProvider.forceFlush().join(10, TimeUnit.SECONDS);
+    } finally {
+      meterProvider.shutdown().join(10, TimeUnit.SECONDS);
+    }
+
+    assertThat(exporter.names).contains(CloudMonitoringMetricRecorder.DIAL_COUNT);
+    assertThat(exporter.names.stream().filter(name -> name.startsWith("otel.")).toArray())
+        .isEmpty();
+  }
+
   private static final class CountingExporter implements MetricExporter {
 
+    final Set<String> names = ConcurrentHashMap.newKeySet();
     final AtomicInteger exports = new AtomicInteger();
     final AtomicInteger flushes = new AtomicInteger();
     final AtomicInteger shutdowns = new AtomicInteger();
@@ -87,6 +125,7 @@ public class CloudMonitoringMetricRecorderTest {
     @Override
     public CompletableResultCode export(Collection<MetricData> metrics) {
       exports.incrementAndGet();
+      metrics.forEach(m -> names.add(m.getName()));
       return CompletableResultCode.ofSuccess();
     }
 
