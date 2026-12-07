@@ -215,8 +215,7 @@ public class ConnectionSocketConscryptTest {
   @Test
   public void postQuantumOnlyClientFailsAgainstAPeerWithoutMlKem() throws Exception {
     TlsServer classicalServer =
-        new TlsServer(
-            TestCertificates.INSTANCE.getServerCertificate(), conscrypt, CLASSICAL_GROUP);
+        new TlsServer(TestCertificates.INSTANCE.getServerCertificate(), conscrypt, CLASSICAL_GROUP);
     classicalServer.start();
     try {
       SSLSocket socket = clientSocket(classicalServer, TlsProvider.CONSCRYPT, HYBRID_GROUP);
