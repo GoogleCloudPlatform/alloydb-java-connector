@@ -30,9 +30,6 @@ import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.Collections;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SNIHostName;
@@ -289,11 +286,10 @@ public class ConnectionSocketConscryptTest {
    */
   private static class TlsServer {
 
-    private final AtomicInteger port = new AtomicInteger();
     private final X509Certificate certificate;
     private final Provider provider;
     private final String namedGroup;
-    private volatile SSLServerSocket serverSocket;
+    private SSLServerSocket serverSocket;
     private Thread thread;
 
     TlsServer(X509Certificate certificate, Provider provider, String namedGroup) {
@@ -302,59 +298,53 @@ public class ConnectionSocketConscryptTest {
       this.namedGroup = namedGroup;
     }
 
+    /**
+     * Binds the server socket on the calling thread, so a setup failure surfaces in the test
+     * directly, then serves handshakes on a background thread.
+     */
     void start() throws Exception {
-      CountDownLatch started = new CountDownLatch(1);
-      AtomicReference<Throwable> startFailure = new AtomicReference<>();
-      thread =
-          new Thread(
-              () -> {
-                try {
-                  SSLContext sslContext =
-                      provider == null
-                          ? SSLContext.getInstance("TLSv1.3")
-                          : SSLContext.getInstance("TLSv1.3", provider);
-                  sslContext.init(keyManagers(certificate), null, new SecureRandom());
-                  serverSocket =
-                      (SSLServerSocket)
-                          sslContext
-                              .getServerSocketFactory()
-                              .createServerSocket(0, 5, InetAddress.getByAddress(LOOPBACK));
-                  port.set(serverSocket.getLocalPort());
-                  started.countDown();
-                  for (; ; ) {
-                    // accept() stays outside the inner try: once stop() closes the server socket
-                    // it throws on every call, and swallowing that would spin this thread forever.
-                    SSLSocket accepted = (SSLSocket) serverSocket.accept();
-                    try (SSLSocket socket = accepted) {
-                      if (namedGroup != null) {
-                        Conscrypt.setNamedGroups(socket, new String[] {namedGroup});
-                      }
-                      socket.startHandshake();
-                    } catch (IOException e) {
-                      // A client that rejects the certificate drops the connection mid-handshake.
-                      // Keep serving the next one.
-                    }
-                  }
-                } catch (Exception e) {
-                  if (port.get() == 0) {
-                    // Nothing ever listened. Without this, getPort() hands back 0 and the test
-                    // fails on connecting to port 0 rather than on whatever actually went wrong.
-                    startFailure.set(e);
-                  }
-                  // Otherwise stop() closed the socket, which lands here and ends the thread.
-                  started.countDown();
-                }
-              });
+      SSLContext sslContext =
+          provider == null
+              ? SSLContext.getInstance("TLSv1.3")
+              : SSLContext.getInstance("TLSv1.3", provider);
+      sslContext.init(keyManagers(certificate), null, new SecureRandom());
+      serverSocket =
+          (SSLServerSocket)
+              sslContext
+                  .getServerSocketFactory()
+                  .createServerSocket(0, 5, InetAddress.getByAddress(LOOPBACK));
+
+      thread = new Thread(this::serve);
       thread.setDaemon(true);
       thread.start();
-      started.await();
-      if (startFailure.get() != null) {
-        throw new IllegalStateException("The test TLS server failed to start.", startFailure.get());
+    }
+
+    private void serve() {
+      try {
+        for (; ; ) {
+          // accept() stays outside handshake()'s try: once stop() closes the server socket it
+          // throws on every call, and swallowing that would spin this thread forever.
+          handshake((SSLSocket) serverSocket.accept());
+        }
+      } catch (IOException e) {
+        // stop() closed the server socket. End the thread.
+      }
+    }
+
+    private void handshake(SSLSocket accepted) {
+      try (SSLSocket socket = accepted) {
+        if (namedGroup != null) {
+          Conscrypt.setNamedGroups(socket, new String[] {namedGroup});
+        }
+        socket.startHandshake();
+      } catch (IOException e) {
+        // A client that rejects the certificate drops the connection mid-handshake. Keep serving
+        // the next one.
       }
     }
 
     int getPort() {
-      return port.get();
+      return serverSocket.getLocalPort();
     }
 
     void stop() {
