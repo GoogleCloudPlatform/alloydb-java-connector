@@ -18,7 +18,6 @@ package com.google.cloud.alloydb;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
-import static org.junit.Assume.assumeFalse;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -63,10 +62,7 @@ public class ConnectionSocketConscryptTest {
   private static final byte[] LOOPBACK = new byte[] {127, 0, 0, 1};
   private static final String LOOPBACK_ADDRESS = "127.0.0.1";
   private static final String HYBRID_GROUP = "X25519MLKEM768";
-
-  // JEP 527 ships ML-KEM in SunJSSE from JDK 27 on, so from there the JRE's provider is no longer
-  // a peer that lacks the hybrid group.
-  private static final boolean JRE_PROVIDER_HAS_ML_KEM = specificationVersion() >= 27;
+  private static final String CLASSICAL_GROUP = "X25519";
 
   private Provider conscrypt;
   private TlsServer server;
@@ -77,10 +73,10 @@ public class ConnectionSocketConscryptTest {
     NativeImage.assumeConscryptIsLoadable();
     conscrypt = ConnectionSocket.selectProvider(TlsProvider.CONSCRYPT);
 
-    server = new TlsServer(TestCertificates.INSTANCE.getServerCertificate(), null);
+    server = new TlsServer(TestCertificates.INSTANCE.getServerCertificate(), null, null);
     server.start();
     mismatchedServer =
-        new TlsServer(TestCertificates.INSTANCE.getMismatchedServerCertificate(), null);
+        new TlsServer(TestCertificates.INSTANCE.getMismatchedServerCertificate(), null, null);
     mismatchedServer.start();
   }
 
@@ -198,7 +194,7 @@ public class ConnectionSocketConscryptTest {
   @Test
   public void postQuantumGroupIsNegotiated() throws Exception {
     TlsServer pqcServer =
-        new TlsServer(TestCertificates.INSTANCE.getServerCertificate(), conscrypt);
+        new TlsServer(TestCertificates.INSTANCE.getServerCertificate(), conscrypt, null);
     pqcServer.start();
     try {
       SSLSocket socket = clientSocket(pqcServer, TlsProvider.CONSCRYPT, HYBRID_GROUP);
@@ -215,21 +211,25 @@ public class ConnectionSocketConscryptTest {
   /**
    * And the converse: a peer without ML-KEM cannot satisfy a client that requires it.
    *
-   * <p>{@link #server} is served by the JRE's provider, which is what makes it a peer without
-   * ML-KEM -- but only before JDK 27, where JEP 527 gives SunJSSE its own ML-KEM support. From
-   * there this peer can satisfy the client and the premise no longer holds, so the test is skipped
-   * rather than left to turn red the day JDK 27 joins the CI matrix.
+   * <p>The peer is restricted to a classical group explicitly rather than relying on the JRE's
+   * provider to lack ML-KEM: JEP 527 is in SunJSSE from JDK 27 and has been backported to JDK
+   * 25.0.5, so whether the JRE's provider has it cannot be read off the version.
    */
   @Test
   public void postQuantumOnlyClientFailsAgainstAPeerWithoutMlKem() throws Exception {
-    assumeFalse(
-        "JDK 27 and later negotiate ML-KEM natively (JEP 527), so this peer is not without it",
-        JRE_PROVIDER_HAS_ML_KEM);
-    SSLSocket socket = clientSocket(server, TlsProvider.CONSCRYPT, HYBRID_GROUP);
+    TlsServer classicalServer =
+        new TlsServer(
+            TestCertificates.INSTANCE.getServerCertificate(), conscrypt, CLASSICAL_GROUP);
+    classicalServer.start();
+    try {
+      SSLSocket socket = clientSocket(classicalServer, TlsProvider.CONSCRYPT, HYBRID_GROUP);
 
-    assertThrows(IOException.class, socket::startHandshake);
+      assertThrows(IOException.class, socket::startHandshake);
 
-    socket.close();
+      socket.close();
+    } finally {
+      classicalServer.stop();
+    }
   }
 
   private SSLSocket clientSocket(TlsServer target) throws Exception {
@@ -268,17 +268,6 @@ public class ConnectionSocketConscryptTest {
     return socket;
   }
 
-  /** The JDK major version: 8 for Java 8, where the property reads "1.8", and 9+ verbatim. */
-  private static int specificationVersion() {
-    String version = System.getProperty("java.specification.version", "");
-    String major = version.startsWith("1.") ? version.substring(2) : version;
-    try {
-      return Integer.parseInt(major);
-    } catch (NumberFormatException e) {
-      return 0;
-    }
-  }
-
   private static TrustManager[] trustManagers(Provider provider) throws Exception {
     KeyStore trustedKeyStore = KeyStore.getInstance(KeyStore.getDefaultType());
     trustedKeyStore.load(null, null);
@@ -295,19 +284,22 @@ public class ConnectionSocketConscryptTest {
   /**
    * A TLS 1.3 server on an ephemeral loopback port that completes handshakes and hangs up. Served
    * by the JRE's provider unless a provider is supplied, which is how a peer that offers ML-KEM is
-   * stood up on a JDK that otherwise has none.
+   * stood up on a JDK that otherwise has none. A Conscrypt server can also be restricted to a
+   * single named group, which is how a peer without ML-KEM is stood up on any JDK.
    */
   private static class TlsServer {
 
     private final AtomicInteger port = new AtomicInteger();
     private final X509Certificate certificate;
     private final Provider provider;
+    private final String namedGroup;
     private volatile SSLServerSocket serverSocket;
     private Thread thread;
 
-    TlsServer(X509Certificate certificate, Provider provider) {
+    TlsServer(X509Certificate certificate, Provider provider, String namedGroup) {
       this.certificate = certificate;
       this.provider = provider;
+      this.namedGroup = namedGroup;
     }
 
     void start() throws Exception {
@@ -330,7 +322,13 @@ public class ConnectionSocketConscryptTest {
                   port.set(serverSocket.getLocalPort());
                   started.countDown();
                   for (; ; ) {
-                    try (SSLSocket socket = (SSLSocket) serverSocket.accept()) {
+                    // accept() stays outside the inner try: once stop() closes the server socket
+                    // it throws on every call, and swallowing that would spin this thread forever.
+                    SSLSocket accepted = (SSLSocket) serverSocket.accept();
+                    try (SSLSocket socket = accepted) {
+                      if (namedGroup != null) {
+                        Conscrypt.setNamedGroups(socket, new String[] {namedGroup});
+                      }
                       socket.startHandshake();
                     } catch (IOException e) {
                       // A client that rejects the certificate drops the connection mid-handshake.
