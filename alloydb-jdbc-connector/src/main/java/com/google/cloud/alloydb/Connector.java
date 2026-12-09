@@ -116,7 +116,8 @@ class Connector {
         accessTokenSupplier,
         userAgents,
         metricRecorders,
-        new DnsInstanceResolver(new DnsJavaResolver()));
+        new DnsInstanceResolver(
+            new DnsJavaResolver(), DnsAllowlist.parse(config.getDnsAllowedTargets())));
   }
 
   Connector(
@@ -279,6 +280,13 @@ class Connector {
       instanceName = config.getInstanceName();
     } else if (config.getDomainName() != null) {
       domainName = config.getDomainName();
+      if (this.config.getDnsAllowedTargets().isEmpty()) {
+        throw new IOException(
+            String.format(
+                "DNS resolution for \"%s\" requires at least one allowed target in '%s' or"
+                    + " ConnectorConfig.Builder.withDnsAllowedTargets.",
+                domainName, ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS));
+      }
       try {
         instanceName = instanceResolver.resolve(domainName);
       } catch (IOException e) {

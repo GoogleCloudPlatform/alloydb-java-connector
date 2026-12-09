@@ -36,6 +36,11 @@ public class ITWriteEndpointTest {
     String writeEndpoint = AlloyDbJdbcWriteEndpointDataSourceFactory.ALLOYDB_PSA_WRITE_ENDPOINT;
     assumeFalse(
         "ALLOYDB_PSA_WRITE_ENDPOINT is not set", writeEndpoint == null || writeEndpoint.isEmpty());
+    String writeEndpointTarget =
+        AlloyDbJdbcWriteEndpointDataSourceFactory.ALLOYDB_PSA_WRITE_ENDPOINT_TARGET;
+    if (writeEndpointTarget == null || writeEndpointTarget.isEmpty()) {
+      throw new IllegalStateException("ALLOYDB_PSA_WRITE_ENDPOINT_TARGET is not set");
+    }
     this.dataSource = AlloyDbJdbcWriteEndpointDataSourceFactory.createDataSource();
   }
 

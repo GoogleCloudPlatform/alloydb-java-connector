@@ -25,6 +25,8 @@ public class AlloyDbJdbcWriteEndpointDataSourceFactory {
   public static final String ALLOYDB_PASS = System.getenv("ALLOYDB_PASS");
   public static final String ALLOYDB_PSA_WRITE_ENDPOINT =
       System.getenv("ALLOYDB_PSA_WRITE_ENDPOINT");
+  public static final String ALLOYDB_PSA_WRITE_ENDPOINT_TARGET =
+      System.getenv("ALLOYDB_PSA_WRITE_ENDPOINT_TARGET");
 
   static HikariDataSource createDataSource() {
     HikariConfig config = new HikariConfig();
@@ -34,6 +36,10 @@ public class AlloyDbJdbcWriteEndpointDataSourceFactory {
     config.setUsername(ALLOYDB_USER);
     config.setPassword(ALLOYDB_PASS);
     config.addDataSourceProperty("socketFactory", "com.google.cloud.alloydb.SocketFactory");
+    if (ALLOYDB_PSA_WRITE_ENDPOINT_TARGET != null) {
+      config.addDataSourceProperty(
+          ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, ALLOYDB_PSA_WRITE_ENDPOINT_TARGET);
+    }
 
     return new HikariDataSource(config);
   }

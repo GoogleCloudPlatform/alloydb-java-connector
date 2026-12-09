@@ -21,6 +21,7 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.cloud.alloydb.v1alpha.InstanceName;
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -249,12 +250,17 @@ public class InternalConnectorRegistryTest {
     String registeredName = "dns-default-config";
     ConnectorRegistry.register(
         registeredName,
-        new ConnectorConfig.Builder().withFailoverPeriod(Duration.ofSeconds(15)).build());
+        new ConnectorConfig.Builder()
+            .withFailoverPeriod(Duration.ofSeconds(15))
+            .withDnsAllowedTargets(Collections.singletonList("projects/123456789"))
+            .build());
     try {
       Connector registeredConnector =
           InternalConnectorRegistry.INSTANCE.getNamedConnector(registeredName);
       assertThat(registeredConnector.getConfig().getFailoverPeriod())
           .isEqualTo(Duration.ofSeconds(15));
+      assertThat(registeredConnector.getConfig().getDnsAllowedTargets())
+          .containsExactly("projects/123456789");
     } finally {
       ConnectorRegistry.close(registeredName);
     }
@@ -277,7 +283,11 @@ public class InternalConnectorRegistryTest {
       AtomicReference<InstanceName> activeInstance = new AtomicReference<>(instance1);
 
       ConnectorConfig connectorConfig =
-          new ConnectorConfig.Builder().withFailoverPeriod(Duration.ofMillis(20)).build();
+          new ConnectorConfig.Builder()
+              .withEnableBuiltinTelemetry(false)
+              .withFailoverPeriod(Duration.ofMillis(20))
+              .withDnsAllowedTargets(Collections.singletonList("projects/<PROJECT>"))
+              .build();
       CredentialFactoryProvider stubCreds =
           new CredentialFactoryProvider(new StubCredentialFactory());
       CredentialFactory credFactory = stubCreds.getInstanceCredentialFactory(connectorConfig);
@@ -329,6 +339,27 @@ public class InternalConnectorRegistryTest {
       InternalConnectorRegistry.INSTANCE.close(namedConnector);
       server.stop();
       scheduled.shutdownNow();
+    }
+  }
+
+  @Test
+  public void connect_namedConnectorWithoutDnsAllowedTargets_rejectsPostgresHostDomain() {
+    String namedConnector = "no-dns-targets-connector";
+    ConnectorRegistry.register(namedConnector, new ConnectorConfig.Builder().build());
+    try {
+      Properties connProps = new Properties();
+      connProps.setProperty(ConnectionConfig.ALLOYDB_NAMED_CONNECTOR, namedConnector);
+      connProps.setProperty(
+          ConnectionConfig.POSTGRES_HOST_PROP, "write-ep.global.alloydb-psa.goog");
+      ConnectionConfig connectionConfig = ConnectionConfig.fromConnectionProperties(connProps);
+
+      IOException ex =
+          assertThrows(
+              IOException.class,
+              () -> InternalConnectorRegistry.INSTANCE.connect(connectionConfig));
+      assertThat(ex).hasMessageThat().contains(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS);
+    } finally {
+      ConnectorRegistry.close(namedConnector);
     }
   }
 

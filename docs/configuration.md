@@ -292,11 +292,13 @@ configuration using the AlloyDB API.
 | alloydbRefreshStrategy | Either `refresh_ahead` where certificates are refreshed in a background thread, or `lazy` where certificates are refreshed as needed. The `lazy` strategy is best when CPU isn't always available (e.g., Cloud Run) |
 | alloydbEnableBuiltinTelemetry | Whether the connector reports its own metrics (dial count and latency, open connections, bytes sent and received, certificate refresh count) to Cloud Monitoring in the instance's project. Defaults to `true`. Set to `false` to turn the reporting off. See [Built-in metrics](#built-in-metrics). | `false` |
 | alloydbFailoverPeriod | How often the connector re-checks DNS TXT records to close stale connections after switchover or failover, in milliseconds. Default is `30000` (30s); set to `0` to disable. | `10000` |
+| alloydbDnsAllowedTargets | Comma-separated list of project, cluster, or instance URIs that a DNS write endpoint TXT record may resolve to (required when connecting via a write endpoint DNS host in the JDBC URL). AlloyDB write endpoint TXT records name the project by number, so targets must use the project number. | `projects/123456789/locations/us-central1/clusters/my-cluster` |
 
 For named connectors, `ConnectorConfig.Builder.withFailoverPeriod(Duration)`
-also configures how often the connector re-checks DNS TXT records to close stale
+configures how often the connector re-checks DNS TXT records to close stale
 connections after switchover or failover (default `30s`, `Duration.ZERO`
-disables).
+disables), and `ConnectorConfig.Builder.withDnsAllowedTargets(List<String>)`
+configures the allowed targets for DNS resolution.
 
 ### Connection Configuration Properties
 
@@ -304,5 +306,5 @@ These properties configure the connection to a specific AlloyDB instance.
 
 | JDBC Property Name |Description | Example  |
 |------------------|---------------------|---------------------|
-| alloydbInstanceName (required unless connecting via a write endpoint DNS host in the JDBC URL) | The AlloyDB Instance database server URI. If unset, the connector resolves the DNS domain name specified as the JDBC URL host via its TXT record. | `projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>` |
+| alloydbInstanceName (required unless connecting via a write endpoint DNS host in the JDBC URL with `alloydbDnsAllowedTargets`) | The AlloyDB Instance database server URI. If unset, the connector resolves the DNS domain name specified as the JDBC URL host via its TXT record and checks it against `alloydbDnsAllowedTargets`. | `projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>` |
 | alloydbNamedConnector | The name of the named connector created using `ConnectorRegistry.register()` | `my-configuration` |

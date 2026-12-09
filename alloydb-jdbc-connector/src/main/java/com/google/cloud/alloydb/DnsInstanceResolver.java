@@ -35,9 +35,11 @@ final class DnsInstanceResolver implements InstanceResolver {
               + "(?:[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)?$");
 
   private final DnsResolver dnsResolver;
+  private final DnsAllowlist allowlist;
 
-  DnsInstanceResolver(DnsResolver dnsResolver) {
+  DnsInstanceResolver(DnsResolver dnsResolver, DnsAllowlist allowlist) {
     this.dnsResolver = dnsResolver;
+    this.allowlist = allowlist != null ? allowlist : DnsAllowlist.EMPTY;
   }
 
   /** Returns whether {@code domainName} is a well-formed DNS domain name. */
@@ -83,6 +85,11 @@ final class DnsInstanceResolver implements InstanceResolver {
               "TXT record for \"%s\" is not a valid instance URI: %s", domainName, txtValue));
     }
 
-    return InstanceName.parse(txtValue);
+    InstanceName instanceName = InstanceName.parse(txtValue);
+    if (!allowlist.allows(instanceName)) {
+      throw new IOException(allowlist.disallowedMessage(domainName, instanceName));
+    }
+
+    return instanceName;
   }
 }

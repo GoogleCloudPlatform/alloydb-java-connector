@@ -211,6 +211,7 @@ jobs:
           ALLOYDB_IMPERSONATED_USER:${{ vars.GOOGLE_CLOUD_PROJECT }}/IMPERSONATED_USER
           ALLOYDB_PSC_INSTANCE_URI:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PSC_INSTANCE_URI
           ALLOYDB_PSA_WRITE_ENDPOINT:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PSA_WRITE_ENDPOINT
+          ALLOYDB_PSA_WRITE_ENDPOINT_TARGET:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PSA_WRITE_ENDPOINT_TARGET
 
     - name: Run tests
       env:
@@ -223,6 +224,7 @@ jobs:
         ALLOYDB_IMPERSONATED_USER: '${{ steps.secrets.outputs.ALLOYDB_IMPERSONATED_USER }}'
         ALLOYDB_PSC_INSTANCE_URI: '${{ steps.secrets.outputs.ALLOYDB_PSC_INSTANCE_URI }}'
         ALLOYDB_PSA_WRITE_ENDPOINT: '${{ steps.secrets.outputs.ALLOYDB_PSA_WRITE_ENDPOINT }}'
+        ALLOYDB_PSA_WRITE_ENDPOINT_TARGET: '${{ steps.secrets.outputs.ALLOYDB_PSA_WRITE_ENDPOINT_TARGET }}'
       run: scripts/test_graalvm.sh
       shell: bash
 
@@ -278,6 +280,7 @@ jobs:
             ALLOYDB_IMPERSONATED_USER:${{ vars.GOOGLE_CLOUD_PROJECT }}/IMPERSONATED_USER
             ALLOYDB_PSC_INSTANCE_URI:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PSC_INSTANCE_URI
             ALLOYDB_PSA_WRITE_ENDPOINT:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PSA_WRITE_ENDPOINT
+            ALLOYDB_PSA_WRITE_ENDPOINT_TARGET:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PSA_WRITE_ENDPOINT_TARGET
 
       - name: Run tests
         env:
@@ -290,6 +293,7 @@ jobs:
           ALLOYDB_IMPERSONATED_USER: '${{ steps.secrets.outputs.ALLOYDB_IMPERSONATED_USER }}'
           ALLOYDB_PSC_INSTANCE_URI: '${{ steps.secrets.outputs.ALLOYDB_PSC_INSTANCE_URI }}'
           ALLOYDB_PSA_WRITE_ENDPOINT: '${{ steps.secrets.outputs.ALLOYDB_PSA_WRITE_ENDPOINT }}'
+          ALLOYDB_PSA_WRITE_ENDPOINT_TARGET: '${{ steps.secrets.outputs.ALLOYDB_PSA_WRITE_ENDPOINT_TARGET }}'
         run: scripts/test_system.sh
         shell: bash
 

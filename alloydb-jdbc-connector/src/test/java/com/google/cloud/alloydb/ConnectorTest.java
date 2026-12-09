@@ -35,6 +35,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -374,7 +375,8 @@ public class ConnectorTest {
         connectionInfoCacheFactory,
         metricRecorders,
         executor,
-        new DnsInstanceResolver(new DnsJavaResolver()));
+        new DnsInstanceResolver(
+            new DnsJavaResolver(), DnsAllowlist.parse(config.getDnsAllowedTargets())));
   }
 
   private Connector newConnector(
@@ -419,7 +421,11 @@ public class ConnectorTest {
         TestCertificates.INSTANCE.buildDnsServerCertificate(dnsKeyPair.getPublic(), domain);
     sslServer.setServerCredentials(dnsCert, dnsKeyPair.getPrivate());
     MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
-    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder()
+            .withEnableBuiltinTelemetry(false)
+            .withDnsAllowedTargets(Collections.singletonList("projects/<PROJECT>"))
+            .build();
     InstanceName instanceName = InstanceName.parse(INSTANCE_NAME);
     Connector connector =
         newConnector(
@@ -462,7 +468,11 @@ public class ConnectorTest {
             serverKeyPair.getPublic(), "other-ep.global.alloydb-psa.goog", "127.0.0.1");
     sslServer.setServerCredentials(mismatchedCert, serverKeyPair.getPrivate());
     MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
-    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder()
+            .withEnableBuiltinTelemetry(false)
+            .withDnsAllowedTargets(Collections.singletonList("projects/<PROJECT>"))
+            .build();
     InstanceName instanceName = InstanceName.parse(INSTANCE_NAME);
     Connector connector =
         newConnector(
@@ -486,7 +496,11 @@ public class ConnectorTest {
     String domain = "missing-ep.global.alloydb-psa.goog";
     IOException resolverCause = new IOException("TXT lookup timed out");
     MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
-    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder()
+            .withEnableBuiltinTelemetry(false)
+            .withDnsAllowedTargets(Collections.singletonList("projects/<PROJECT>"))
+            .build();
     Connector connector =
         newConnector(
             connectorConfig,
@@ -520,7 +534,11 @@ public class ConnectorTest {
     sslServer.setServerCredentials(serverCert, serverKeyPair.getPrivate());
     InstanceName instanceName = InstanceName.parse(INSTANCE_NAME);
     MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
-    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder()
+            .withEnableBuiltinTelemetry(false)
+            .withDnsAllowedTargets(Collections.singletonList("projects/<PROJECT>"))
+            .build();
     AtomicInteger cacheCreations = new AtomicInteger();
     ConnectionInfoCacheFactory delegateFactory =
         new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD);
@@ -577,7 +595,11 @@ public class ConnectorTest {
 
     MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
     ConnectorConfig watchedConfig =
-        new ConnectorConfig.Builder().withFailoverPeriod(Duration.ofMillis(20)).build();
+        new ConnectorConfig.Builder()
+            .withEnableBuiltinTelemetry(false)
+            .withFailoverPeriod(Duration.ofMillis(20))
+            .withDnsAllowedTargets(Collections.singletonList("projects/<PROJECT>"))
+            .build();
     Connector watchedConnector =
         newConnector(
             watchedConfig,
@@ -616,7 +638,11 @@ public class ConnectorTest {
     // Period of 0 disables watching DNS names.
     activeInstance.set(instance1);
     ConnectorConfig unwatchedConfig =
-        new ConnectorConfig.Builder().withFailoverPeriod(Duration.ZERO).build();
+        new ConnectorConfig.Builder()
+            .withEnableBuiltinTelemetry(false)
+            .withFailoverPeriod(Duration.ZERO)
+            .withDnsAllowedTargets(Collections.singletonList("projects/<PROJECT>"))
+            .build();
     Connector unwatchedConnector =
         newConnector(
             unwatchedConfig,
@@ -644,7 +670,8 @@ public class ConnectorTest {
   public void connect_whenBothInstanceNameAndDomainNameSet_prefersInstanceName()
       throws IOException {
     MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
-    ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder().withEnableBuiltinTelemetry(false).build();
     AtomicInteger resolverCalls = new AtomicInteger();
     Connector connector =
         newConnector(
@@ -683,6 +710,114 @@ public class ConnectorTest {
         new ConnectionConfig.Builder().withConnectorConfig(config).build();
 
     assertThrows(IllegalArgumentException.class, () -> connector.connect(emptyConfig));
+  }
+
+  @Test
+  public void connect_withDnsDomainAndNoAllowedTargets_throwsIOException() {
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig config = new ConnectorConfig.Builder().build();
+    AtomicInteger resolverCalls = new AtomicInteger();
+    Connector connector =
+        newConnector(
+            config,
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            new ConcurrentHashMap<>(),
+            defaultExecutor,
+            name -> {
+              resolverCalls.incrementAndGet();
+              return InstanceName.parse(INSTANCE_NAME);
+            });
+    ConnectionConfig dnsConfig =
+        new ConnectionConfig.Builder()
+            .withConnectorConfig(config)
+            .withDomainName("write-ep.global.alloydb-psa.goog")
+            .build();
+
+    IOException ex = assertThrows(IOException.class, () -> connector.connect(dnsConfig));
+    assertThat(ex).hasMessageThat().contains(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS);
+    assertThat(resolverCalls.get()).isEqualTo(0);
+  }
+
+  @Test
+  public void
+      connect_withDnsDomainToDisallowedTarget_throwsIOExceptionAndWatcherKeepsOpenConnections()
+          throws Exception {
+    String domain = "write-ep.global.alloydb-psa.goog";
+    KeyPair serverKeyPair = RsaKeyPairGenerator.generateKeyPair();
+    X509Certificate serverCert =
+        TestCertificates.INSTANCE.buildDnsServerCertificate(serverKeyPair.getPublic(), domain);
+    sslServer.setServerCredentials(serverCert, serverKeyPair.getPrivate());
+
+    String disallowedInstance =
+        "projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER2>/instances/<INSTANCE2>";
+    AtomicReference<String> activeRecord = new AtomicReference<>(INSTANCE_NAME);
+    List<String> allowedTargets =
+        Collections.singletonList("projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>");
+
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder()
+            .withEnableBuiltinTelemetry(false)
+            .withFailoverPeriod(Duration.ofMillis(20))
+            .withDnsAllowedTargets(allowedTargets)
+            .build();
+    InstanceResolver resolver =
+        new DnsInstanceResolver(
+            name -> Collections.singletonList(activeRecord.get()),
+            DnsAllowlist.parse(allowedTargets));
+    Connector connector =
+        newConnector(
+            connectorConfig,
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            new ConcurrentHashMap<>(),
+            defaultExecutor,
+            resolver);
+
+    ConnectionConfig dnsConfig =
+        new ConnectionConfig.Builder()
+            .withConnectorConfig(connectorConfig)
+            .withDomainName(domain)
+            .build();
+    Socket allowedSocket = connector.connect(dnsConfig);
+    try {
+      assertThat(readLine(allowedSocket)).isEqualTo(SERVER_MESSAGE);
+
+      // Point TXT record to a disallowed cluster: new dials fail and existing connection stays
+      // open across watcher ticks.
+      activeRecord.set(disallowedInstance);
+      IOException ex = assertThrows(IOException.class, () -> connector.connect(dnsConfig));
+      assertThat(ex).hasMessageThat().contains("not an allowed target");
+
+      waitUntilClosed(allowedSocket, Duration.ofMillis(120));
+      assertThat(allowedSocket.isClosed()).isFalse();
+    } finally {
+      allowedSocket.close();
+    }
+  }
+
+  @Test
+  public void connect_withInstanceName_notRestrictedByDnsAllowedTargets() throws IOException {
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectorConfig connectorConfig =
+        new ConnectorConfig.Builder()
+            .withEnableBuiltinTelemetry(false)
+            .withDnsAllowedTargets(Collections.singletonList("projects/other-project"))
+            .build();
+    Connector connector = newConnector(connectorConfig, mock);
+    ConnectionConfig uriConfig =
+        new ConnectionConfig.Builder()
+            .withConnectorConfig(connectorConfig)
+            .withInstanceName(InstanceName.parse(INSTANCE_NAME))
+            .build();
+
+    Socket socket = connector.connect(uriConfig);
+    try {
+      assertThat(readLine(socket)).isEqualTo(SERVER_MESSAGE);
+    } finally {
+      socket.close();
+    }
   }
 
   private static void waitUntilClosed(Socket socket, Duration timeout) throws InterruptedException {

@@ -19,6 +19,7 @@ package com.google.cloud.alloydb;
 import com.google.cloud.alloydb.v1alpha.InstanceName;
 import com.google.common.base.Preconditions;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -40,6 +41,7 @@ class ConnectionConfig {
   public static final String ALLOYDB_REFRESH_STRATEGY = "alloydbRefreshStrategy";
   public static final String ALLOYDB_ENABLE_BUILTIN_TELEMETRY = "alloydbEnableBuiltinTelemetry";
   public static final String ALLOYDB_FAILOVER_PERIOD = "alloydbFailoverPeriod";
+  public static final String ALLOYDB_DNS_ALLOWED_TARGETS = "alloydbDnsAllowedTargets";
   public static final String POSTGRES_HOST_PROP = "PGHOST";
   public static final AuthType DEFAULT_AUTH_TYPE = AuthType.PASSWORD;
   public static final IpType DEFAULT_IP_TYPE = IpType.PRIVATE;
@@ -136,6 +138,29 @@ class ConnectionConfig {
       failoverPeriod = Duration.ofMillis(millis);
     }
 
+    final String dnsAllowedTargetsStr = props.getProperty(ALLOYDB_DNS_ALLOWED_TARGETS);
+    final List<String> dnsAllowedTargets;
+    if (dnsAllowedTargetsStr != null && !dnsAllowedTargetsStr.trim().isEmpty()) {
+      String[] parts = dnsAllowedTargetsStr.split(",", -1);
+      List<String> parsedTargets = new ArrayList<>(parts.length);
+      for (String part : parts) {
+        parsedTargets.add(part.trim());
+      }
+      DnsAllowlist.parse(parsedTargets);
+      dnsAllowedTargets = Collections.unmodifiableList(parsedTargets);
+    } else {
+      dnsAllowedTargets = Collections.emptyList();
+    }
+    if (domainName != null
+        && (namedConnector == null || namedConnector.isEmpty())
+        && dnsAllowedTargets.isEmpty()) {
+      throw new IllegalArgumentException(
+          String.format(
+              "Connecting via DNS domain name '%s' requires at least one allowed target in '%s'"
+                  + " (or specify '%s')",
+              domainName, ALLOYDB_DNS_ALLOWED_TARGETS, ALLOYDB_INSTANCE_NAME));
+    }
+
     ConnectorConfig.Builder connectorConfigBuilder =
         new ConnectorConfig.Builder()
             .withTargetPrincipal(targetPrincipal)
@@ -145,7 +170,8 @@ class ConnectionConfig {
             .withGoogleCredentialsPath(googleCredentialsPath)
             .withQuotaProject(quotaProject)
             .withRefreshStrategy(refreshStrategy)
-            .withEnableBuiltinTelemetry(enableBuiltinTelemetry);
+            .withEnableBuiltinTelemetry(enableBuiltinTelemetry)
+            .withDnsAllowedTargets(dnsAllowedTargets);
     if (failoverPeriod != null) {
       connectorConfigBuilder.withFailoverPeriod(failoverPeriod);
     }

@@ -23,6 +23,7 @@ import com.google.cloud.alloydb.v1alpha.InstanceName;
 import com.google.common.base.Objects;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
 import java.util.stream.Collectors;
@@ -305,16 +306,19 @@ public class ConnectionConfigTest {
   public void testDnsDomainFromPostgresHostAndEagerNormalization() {
     Properties props = new Properties();
     props.setProperty(ConnectionConfig.POSTGRES_HOST_PROP, "My-Write-Ep.Global.AlloyDB-PSA.Goog.");
+    props.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "projects/p");
 
     ConnectionConfig config = ConnectionConfig.fromConnectionProperties(props);
     assertThat(config.getInstanceName()).isNull();
     assertThat(config.getDomainName()).isEqualTo("my-write-ep.global.alloydb-psa.goog");
     assertThat(config.getConnectorConfig().getFailoverPeriod())
         .isEqualTo(ConnectorConfig.DEFAULT_FAILOVER_PERIOD);
+    assertThat(config.getConnectorConfig().getDnsAllowedTargets()).containsExactly("projects/p");
 
     Properties lowercaseProps = new Properties();
     lowercaseProps.setProperty(
         ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    lowercaseProps.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "projects/p");
     ConnectionConfig lowercaseConfig = ConnectionConfig.fromConnectionProperties(lowercaseProps);
     assertThat(config).isEqualTo(lowercaseConfig);
     assertThat(config.hashCode()).isEqualTo(lowercaseConfig.hashCode());
@@ -326,7 +330,69 @@ public class ConnectionConfigTest {
 
     Properties uriProps = new Properties();
     uriProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, resolved.toString());
+    uriProps.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "projects/p");
     assertThat(resolvedConfig).isEqualTo(ConnectionConfig.fromConnectionProperties(uriProps));
+  }
+
+  @Test
+  public void testDnsAllowedTargetsFromProps() {
+    Properties multiProps = new Properties();
+    multiProps.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    multiProps.setProperty(
+        ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS,
+        "projects/123456789, projects/123456789/locations/us-central1/clusters/c1");
+    ConnectionConfig multiConfig = ConnectionConfig.fromConnectionProperties(multiProps);
+    assertThat(multiConfig.getConnectorConfig().getDnsAllowedTargets())
+        .containsExactly(
+            "projects/123456789", "projects/123456789/locations/us-central1/clusters/c1")
+        .inOrder();
+
+    // Blank property is treated as unset for explicit instance URI connections.
+    Properties blankWithUri = new Properties();
+    blankWithUri.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    blankWithUri.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "   ");
+    assertThat(
+            ConnectionConfig.fromConnectionProperties(blankWithUri)
+                .getConnectorConfig()
+                .getDnsAllowedTargets())
+        .isEmpty();
+
+    // Unnamed DNS connections require at least one allowed target.
+    Properties missingTargets = new Properties();
+    missingTargets.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    IllegalArgumentException missingEx =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ConnectionConfig.fromConnectionProperties(missingTargets));
+    assertThat(missingEx).hasMessageThat().contains(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS);
+
+    // Named connector supplies its own ConnectorConfig, so JDBC property may omit allowed targets.
+    Properties namedConnectorProps = new Properties();
+    namedConnectorProps.setProperty(ConnectionConfig.ALLOYDB_NAMED_CONNECTOR, "my-connector");
+    namedConnectorProps.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    ConnectionConfig namedConfig = ConnectionConfig.fromConnectionProperties(namedConnectorProps);
+    assertThat(namedConfig.getDomainName()).isEqualTo("my-write-ep.global.alloydb-psa.goog");
+    assertThat(namedConfig.getConnectorConfig().getDnsAllowedTargets()).isEmpty();
+
+    // Malformed targets and trailing/empty commas fail validation.
+    Properties malformedProps = new Properties();
+    malformedProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    malformedProps.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "my-project");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(malformedProps));
+
+    Properties trailingCommaProps = new Properties();
+    trailingCommaProps.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    trailingCommaProps.setProperty(
+        ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "projects/123456789,");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(trailingCommaProps));
   }
 
   @Test
@@ -419,11 +485,16 @@ public class ConnectionConfigTest {
   @Test
   public void testFromDriverParseUrl() {
     Properties dnsProps =
-        Driver.parseURL("jdbc:postgresql://Write-Ep.Global.AlloyDB-PSA.Goog/mydb", null);
+        Driver.parseURL(
+            "jdbc:postgresql://Write-Ep.Global.AlloyDB-PSA.Goog/mydb"
+                + "?alloydbDnsAllowedTargets=projects/123456789",
+            null);
     assertThat(dnsProps).isNotNull();
     ConnectionConfig dnsConfig = ConnectionConfig.fromConnectionProperties(dnsProps);
     assertThat(dnsConfig.getDomainName()).isEqualTo("write-ep.global.alloydb-psa.goog");
     assertThat(dnsConfig.getInstanceName()).isNull();
+    assertThat(dnsConfig.getConnectorConfig().getDnsAllowedTargets())
+        .isEqualTo(Collections.singletonList("projects/123456789"));
 
     Properties uriProps =
         Driver.parseURL("jdbc:postgresql:///mydb?alloydbInstanceName=" + INSTANCE_NAME, null);

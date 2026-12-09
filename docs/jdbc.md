@@ -317,22 +317,45 @@ config.addDataSourceProperty("alloydbIpType", "PUBLIC");
 
 You can connect using an AlloyDB write endpoint DNS name whose TXT record holds
 the target instance URI by passing the write endpoint DNS name as the host in
-the JDBC URL (without setting `alloydbInstanceName`). Write endpoint DNS names
-only resolve from within the VPC network of the cluster. If both
-`alloydbInstanceName` and a JDBC URL host are set, `alloydbInstanceName` takes
-precedence.
+the JDBC URL (without setting `alloydbInstanceName`) and setting
+`alloydbDnsAllowedTargets` (or `ConnectorConfig.Builder.withDnsAllowedTargets`
+for named connectors). Write endpoint DNS names only resolve from within the VPC
+network of the cluster. If both `alloydbInstanceName` and a JDBC URL host are
+set, `alloydbInstanceName` takes precedence.
+
+`alloydbDnsAllowedTargets` lists the instances a DNS name may resolve to
+(comma-separated), so that a tampered or misconfigured DNS record cannot
+redirect connections to an unintended instance. Each target is an instance URI,
+a cluster URI (allowing any instance in the cluster), or a project URI (allowing
+any instance in the project):
+
+```text
+projects/PROJECT/locations/REGION/clusters/CLUSTER/instances/INSTANCE
+projects/PROJECT/locations/REGION/clusters/CLUSTER
+projects/PROJECT
+```
+
+AlloyDB write endpoint TXT records name the project by its **number** (for
+example, `projects/123456789/...`), not its ID. Targets are compared exactly, so
+they must also use the project number. Find it with
+`gcloud projects describe PROJECT_ID --format='value(projectNumber)'`, or check
+the record directly with `dig +short TXT <write-endpoint>` from within the VPC.
 
 When `alloydbInstanceName` is not set, the connector reads the host of the JDBC
-URL as a write endpoint DNS name and looks up its TXT record. A host that has no
-such record fails to connect.
+URL as a write endpoint DNS name and looks up its TXT record. Connections fail
+when no allowed target is configured, when the host has no valid TXT record, or
+when the TXT record points to an instance outside the allowed targets. Explicit
+`alloydbInstanceName` connections are not restricted by
+`alloydbDnsAllowedTargets`.
 
 The connector periodically re-checks the TXT record every 30 seconds by default
 (configurable via the `alloydbFailoverPeriod` connection property in
 milliseconds — `30000` by default, `0` disables — or
 `ConnectorConfig.Builder.withFailoverPeriod(Duration)` on a named connector).
-When the TXT record points to a different instance, for example after a
+When the TXT record points to a different allowed instance, for example after a
 switchover or failover, the connector closes connections opened through that DNS
-name so the connection pool can reconnect to the new primary.
+name so the connection pool can reconnect to the new primary. If the TXT record
+points to a disallowed target, existing connections remain open.
 
 ```java
 HikariConfig config = new HikariConfig();
@@ -343,6 +366,9 @@ config.setUsername(System.getenv("ALLOYDB_USER"));
 config.setPassword(System.getenv("ALLOYDB_PASS"));
 
 config.addDataSourceProperty("socketFactory", "com.google.cloud.alloydb.SocketFactory");
+config.addDataSourceProperty(
+    "alloydbDnsAllowedTargets",
+    "projects/123456789/locations/us-central1/clusters/my-cluster");
 // Optional: override the default 30000 ms (30s) DNS switchover check interval (0 disables).
 config.addDataSourceProperty("alloydbFailoverPeriod", "10000");
 ```
