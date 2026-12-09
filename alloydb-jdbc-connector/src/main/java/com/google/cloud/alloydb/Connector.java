@@ -23,11 +23,16 @@ import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import java.io.IOException;
 import java.net.Socket;
 import java.security.KeyPair;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,6 +56,16 @@ class Connector {
   private final ConcurrentHashMap<String, MetricExporter> metricExporters;
   private final InstrumentedSocket.Tracker socketTracker;
   private final Object socketTrackerGuard = new Object();
+  private final InstanceResolver instanceResolver;
+  private final ThreadPoolExecutor dnsWatcherCloseExecutor;
+  private final Object domainsGuard = new Object();
+
+  /** The watcher for each DNS name that this connector has dialed through. */
+  @GuardedBy("domainsGuard")
+  private final Map<String, DnsWatcher> domains = new HashMap<>();
+
+  @GuardedBy("domainsGuard")
+  private boolean closed;
 
   @GuardedBy("socketTrackerGuard")
   private ScheduledFuture<?> socketTrackerTick;
@@ -91,6 +106,31 @@ class Connector {
       AccessTokenSupplier accessTokenSupplier,
       String userAgents,
       ConcurrentHashMap<InstanceName, MetricRecorder> metricRecorders) {
+    this(
+        config,
+        executor,
+        connectionInfoRepo,
+        clientConnectorKeyPair,
+        connectionInfoCacheFactory,
+        instances,
+        accessTokenSupplier,
+        userAgents,
+        metricRecorders,
+        new DnsInstanceResolver(
+            new DnsJavaResolver(), DnsAllowlist.parse(config.getDnsAllowedTargets())));
+  }
+
+  Connector(
+      ConnectorConfig config,
+      ListeningScheduledExecutorService executor,
+      ConnectionInfoRepository connectionInfoRepo,
+      KeyPair clientConnectorKeyPair,
+      ConnectionInfoCacheFactory connectionInfoCacheFactory,
+      ConcurrentHashMap<ConnectionConfig, ConnectionInfoCache> instances,
+      AccessTokenSupplier accessTokenSupplier,
+      String userAgents,
+      ConcurrentHashMap<InstanceName, MetricRecorder> metricRecorders,
+      InstanceResolver instanceResolver) {
     this.config = config;
     this.executor = executor;
     this.connectionInfoRepo = connectionInfoRepo;
@@ -103,6 +143,28 @@ class Connector {
     this.metricRecorders = metricRecorders;
     this.metricExporters = new ConcurrentHashMap<>();
     this.socketTracker = new InstrumentedSocket.Tracker();
+    this.instanceResolver = instanceResolver;
+    this.dnsWatcherCloseExecutor = newDnsWatcherCloseExecutor();
+  }
+
+  static ThreadPoolExecutor newDnsWatcherCloseExecutor() {
+    AtomicInteger threadNumber = new AtomicInteger(1);
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            16,
+            16,
+            60L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            runnable -> {
+              Thread thread =
+                  new Thread(
+                      runnable, "alloydb-dns-watcher-close-" + threadNumber.getAndIncrement());
+              thread.setDaemon(true);
+              return thread;
+            });
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
   }
 
   /**
@@ -143,6 +205,14 @@ class Connector {
 
   public void close() throws IOException {
     logger.debug("Close all connections and remove them from cache.");
+    synchronized (domainsGuard) {
+      closed = true;
+      for (DnsWatcher watcher : domains.values()) {
+        watcher.stop();
+      }
+      domains.clear();
+    }
+    dnsWatcherCloseExecutor.shutdown();
     synchronized (socketTrackerGuard) {
       if (socketTrackerTick != null) {
         socketTrackerTick.cancel(false);
@@ -178,17 +248,78 @@ class Connector {
     this.metricExporters.clear();
   }
 
+  private DnsWatcher watchDomain(String domainName) {
+    synchronized (domainsGuard) {
+      if (closed) {
+        throw new IllegalStateException("Connector is closed.");
+      }
+      DnsWatcher watcher = domains.get(domainName);
+      if (watcher == null) {
+        watcher =
+            new DnsWatcher(
+                domainName,
+                instanceResolver,
+                executor,
+                config.getFailoverPeriod(),
+                dnsWatcherCloseExecutor);
+        domains.put(domainName, watcher);
+      }
+      return watcher;
+    }
+  }
+
   Socket connect(ConnectionConfig config) throws IOException {
     long startNanos = System.nanoTime();
 
-    InstanceName instanceName = config.getInstanceName();
+    InstanceName instanceName;
+    // The DNS name the connection is dialed through, or null when it is dialed by instance URI.
+    String domainName = null;
+    DnsWatcher watcher = null;
+
+    if (config.getInstanceName() != null) {
+      instanceName = config.getInstanceName();
+    } else if (config.getDomainName() != null) {
+      domainName = config.getDomainName();
+      if (this.config.getDnsAllowedTargets().isEmpty()) {
+        throw new IOException(
+            String.format(
+                "DNS resolution for \"%s\" requires at least one allowed target in '%s' or"
+                    + " ConnectorConfig.Builder.withDnsAllowedTargets.",
+                domainName, ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS));
+      }
+      try {
+        instanceName = instanceResolver.resolve(domainName);
+      } catch (IOException e) {
+        logger.debug(String.format("[%s] Failed to resolve the DNS name.", domainName), e);
+        // The driver shows this message to the user, so it says why the host was looked up.
+        throw new IOException(
+            String.format(
+                "Failed to resolve an AlloyDB instance for JDBC URL host \"%s\": %s. The connector"
+                    + " reads the JDBC URL host as a write endpoint DNS name because '%s' is not"
+                    + " set.",
+                domainName, e.getMessage(), ConnectionConfig.ALLOYDB_INSTANCE_NAME),
+            e);
+      }
+      logger.debug(String.format("[%s] Resolved domain name %s", instanceName, domainName));
+      if (!this.config.getFailoverPeriod().isZero()) {
+        watcher = watchDomain(domainName);
+      }
+    } else {
+      throw new IllegalArgumentException(
+          "Either alloydbInstanceName or a DNS domain name must be provided.");
+    }
+    // The connection info cache is keyed by instance only, so a dial by DNS name and a dial by
+    // instance URI share one entry.
+    ConnectionConfig resolvedConfig =
+        config.getDomainName() == null ? config : config.withResolvedInstance(instanceName);
+
     MetricRecorder metricRecorder = getMetricRecorder(instanceName);
 
-    boolean iamAuthn = config.getAuthType() == AuthType.IAM;
+    boolean iamAuthn = resolvedConfig.getAuthType() == AuthType.IAM;
     // Whether the connector already held connection info for this instance before this dial.
-    boolean cacheHit = instances.containsKey(config);
+    boolean cacheHit = instances.containsKey(resolvedConfig);
 
-    ConnectionInfoCache connectionInfoCache = getConnection(config, metricRecorder);
+    ConnectionInfoCache connectionInfoCache = getConnection(resolvedConfig, metricRecorder);
     ConnectionInfo connectionInfo;
     try {
       connectionInfo = connectionInfoCache.getConnectionInfo();
@@ -201,7 +332,12 @@ class Connector {
     try {
       ConnectionSocket socket =
           new ConnectionSocket(
-              connectionInfo, config, clientConnectorKeyPair, accessTokenSupplier, userAgents);
+              connectionInfo,
+              resolvedConfig,
+              clientConnectorKeyPair,
+              accessTokenSupplier,
+              userAgents,
+              domainName);
       s = socket.connect();
     } catch (SSLException e) {
       logger.debug(String.format("[%s] TLS handshake failed! Trigger a refresh.", instanceName));
@@ -235,27 +371,34 @@ class Connector {
 
     // The dial is complete and every way it can fail has been recorded above. What follows is the
     // success path's bookkeeping, deliberately outside those handlers: a metric recorder that
-    // throws is not a failed dial, and must not be recorded as one or trigger a refresh. It is
-    // also all done before the socket is wrapped, which leaves nothing between counting the
-    // connection as open and handing it back that could throw and strand a connection counted as
-    // open that can never be closed.
+    // throws is not a failed dial, and must not be recorded as one or trigger a refresh. The
+    // telemetry is recorded before the socket is wrapped. The only step after the wrap is the
+    // watcher's bookkeeping; if that throws, the catch below closes the wrapper, which reports the
+    // close.
+    Socket result = s;
     try {
       recordDial(metricRecorder, iamAuthn, cacheHit, TelemetryAttributes.DIAL_SUCCESS);
       metricRecorder.recordDialLatency((System.nanoTime() - startNanos) / 1_000_000.0);
 
       // When telemetry is disabled there is nothing to count, so hand back the socket itself
       // rather than paying for an instrumented wrapper on every read and write.
-      if (!metricRecorder.isEnabled()) {
-        return s;
+      if (metricRecorder.isEnabled()) {
+        // There is a connection that can be abandoned now, so the tracker needs its schedule.
+        startSocketTracker();
+        result =
+            new InstrumentedSocket(
+                s, metricRecorder, TelemetryAttributes.forConnection(iamAuthn), socketTracker);
       }
-      // There is a connection that can be abandoned now, so the tracker needs its schedule.
-      startSocketTracker();
-      return new InstrumentedSocket(
-          s, metricRecorder, TelemetryAttributes.forConnection(iamAuthn), socketTracker);
+      if (watcher != null) {
+        // Track the socket that is handed back, so that a close after a switchover runs through
+        // the instrumented wrapper and is counted.
+        watcher.track(result, instanceName);
+      }
+      return result;
     } catch (RuntimeException e) {
-      // Recording telemetry must not leak a connection. The caller never receives this socket, so
-      // nothing else will ever close it.
-      closeQuietly(s, instanceName);
+      // Bookkeeping must not leak a connection. The caller never receives this socket, so nothing
+      // else will ever close it.
+      closeQuietly(result, instanceName);
       throw e;
     }
   }

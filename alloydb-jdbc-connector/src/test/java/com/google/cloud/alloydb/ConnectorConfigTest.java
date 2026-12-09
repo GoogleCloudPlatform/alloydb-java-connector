@@ -21,7 +21,9 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.common.base.Objects;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.Supplier;
 import org.junit.Test;
@@ -302,6 +304,73 @@ public class ConnectorConfigTest {
                 wantGoogleCredentialsPath,
                 wantQuotaProject,
                 RefreshStrategy.REFRESH_AHEAD,
-                true));
+                true,
+                ConnectorConfig.DEFAULT_FAILOVER_PERIOD,
+                Collections.emptyList()));
+  }
+
+  @Test
+  public void testFailoverPeriod() {
+    ConnectorConfig defaultConfig = new ConnectorConfig.Builder().build();
+    assertThat(defaultConfig.getFailoverPeriod()).isEqualTo(java.time.Duration.ofSeconds(30));
+
+    ConnectorConfig zeroConfig =
+        new ConnectorConfig.Builder().withFailoverPeriod(java.time.Duration.ZERO).build();
+    assertThat(zeroConfig.getFailoverPeriod()).isEqualTo(java.time.Duration.ZERO);
+
+    ConnectorConfig nullConfig = new ConnectorConfig.Builder().withFailoverPeriod(null).build();
+    assertThat(nullConfig.getFailoverPeriod()).isEqualTo(ConnectorConfig.DEFAULT_FAILOVER_PERIOD);
+
+    ConnectorConfig customConfig =
+        new ConnectorConfig.Builder().withFailoverPeriod(java.time.Duration.ofSeconds(45)).build();
+    assertThat(customConfig.getFailoverPeriod()).isEqualTo(java.time.Duration.ofSeconds(45));
+    assertThat(customConfig).isNotEqualTo(defaultConfig);
+  }
+
+  @Test
+  public void testBuild_failsWhenFailoverPeriodIsNegative() {
+    ConnectorConfig.Builder negativeBuilder =
+        new ConnectorConfig.Builder().withFailoverPeriod(java.time.Duration.ofSeconds(-1));
+    assertThrows(IllegalStateException.class, negativeBuilder::build);
+  }
+
+  @Test
+  public void testDnsAllowedTargets() {
+    ConnectorConfig defaultConfig = new ConnectorConfig.Builder().build();
+    assertThat(defaultConfig.getDnsAllowedTargets()).isEmpty();
+
+    ConnectorConfig nullConfig = new ConnectorConfig.Builder().withDnsAllowedTargets(null).build();
+    assertThat(nullConfig.getDnsAllowedTargets()).isEmpty();
+    assertThat(nullConfig).isEqualTo(defaultConfig);
+
+    List<String> mutableTargets = new ArrayList<>();
+    mutableTargets.add("projects/123456789");
+    mutableTargets.add("projects/123456789/locations/us-central1/clusters/my-cluster");
+    ConnectorConfig customConfig =
+        new ConnectorConfig.Builder().withDnsAllowedTargets(mutableTargets).build();
+    mutableTargets.add("projects/987654321");
+
+    List<String> configuredTargets = customConfig.getDnsAllowedTargets();
+    assertThat(configuredTargets)
+        .containsExactly(
+            "projects/123456789", "projects/123456789/locations/us-central1/clusters/my-cluster")
+        .inOrder();
+    assertThrows(UnsupportedOperationException.class, () -> configuredTargets.add("projects/000"));
+    assertThat(customConfig).isNotEqualTo(defaultConfig);
+    assertThat(customConfig.hashCode()).isNotEqualTo(defaultConfig.hashCode());
+  }
+
+  @Test
+  public void testBuild_failsWhenDnsAllowedTargetsMalformed() {
+    ConnectorConfig.Builder malformedBuilder =
+        new ConnectorConfig.Builder()
+            .withDnsAllowedTargets(Arrays.asList("projects/123456789", "not-a-valid-target"));
+    IllegalStateException ex = assertThrows(IllegalStateException.class, malformedBuilder::build);
+    assertThat(ex).hasMessageThat().contains("Invalid allowed target");
+
+    ConnectorConfig.Builder nullElementBuilder =
+        new ConnectorConfig.Builder()
+            .withDnsAllowedTargets(Arrays.asList("projects/123456789", null));
+    assertThrows(IllegalStateException.class, nullElementBuilder::build);
   }
 }

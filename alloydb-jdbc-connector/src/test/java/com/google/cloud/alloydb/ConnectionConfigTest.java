@@ -16,15 +16,19 @@
 package com.google.cloud.alloydb;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
 import com.google.cloud.alloydb.v1alpha.InstanceName;
 import com.google.common.base.Objects;
+import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
 import java.util.stream.Collectors;
 import org.junit.Test;
+import org.postgresql.Driver;
 
 public class ConnectionConfigTest {
 
@@ -295,7 +299,269 @@ public class ConnectionConfigTest {
             .build();
 
     assertThat(config.hashCode())
-        .isEqualTo(Objects.hashCode(wantInstance, wantNamedConnector, ipType, cc));
+        .isEqualTo(Objects.hashCode(wantInstance, null, wantNamedConnector, ipType, cc));
+  }
+
+  @Test
+  public void testDnsDomainFromPostgresHostAndEagerNormalization() {
+    Properties props = new Properties();
+    props.setProperty(ConnectionConfig.POSTGRES_HOST_PROP, "My-Write-Ep.Global.AlloyDB-PSA.Goog.");
+    props.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "projects/p");
+
+    ConnectionConfig config = ConnectionConfig.fromConnectionProperties(props);
+    assertThat(config.getInstanceName()).isNull();
+    assertThat(config.getDomainName()).isEqualTo("my-write-ep.global.alloydb-psa.goog");
+    assertThat(config.getConnectorConfig().getFailoverPeriod())
+        .isEqualTo(ConnectorConfig.DEFAULT_FAILOVER_PERIOD);
+    assertThat(config.getConnectorConfig().getDnsAllowedTargets()).containsExactly("projects/p");
+
+    Properties lowercaseProps = new Properties();
+    lowercaseProps.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    lowercaseProps.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "projects/p");
+    ConnectionConfig lowercaseConfig = ConnectionConfig.fromConnectionProperties(lowercaseProps);
+    assertThat(config).isEqualTo(lowercaseConfig);
+    assertThat(config.hashCode()).isEqualTo(lowercaseConfig.hashCode());
+
+    InstanceName resolved = InstanceName.parse("projects/p/locations/r/clusters/c/instances/i");
+    ConnectionConfig resolvedConfig = config.withResolvedInstance(resolved);
+    assertThat(resolvedConfig.getInstanceName()).isEqualTo(resolved);
+    assertThat(resolvedConfig.getDomainName()).isNull();
+
+    Properties uriProps = new Properties();
+    uriProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, resolved.toString());
+    uriProps.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "projects/p");
+    assertThat(resolvedConfig).isEqualTo(ConnectionConfig.fromConnectionProperties(uriProps));
+  }
+
+  @Test
+  public void testDnsAllowedTargetsFromProps() {
+    Properties multiProps = new Properties();
+    multiProps.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    multiProps.setProperty(
+        ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS,
+        "projects/123456789, projects/123456789/locations/us-central1/clusters/c1");
+    ConnectionConfig multiConfig = ConnectionConfig.fromConnectionProperties(multiProps);
+    assertThat(multiConfig.getConnectorConfig().getDnsAllowedTargets())
+        .containsExactly(
+            "projects/123456789", "projects/123456789/locations/us-central1/clusters/c1")
+        .inOrder();
+
+    // Blank property is treated as unset for explicit instance URI connections.
+    Properties blankWithUri = new Properties();
+    blankWithUri.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    blankWithUri.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "   ");
+    assertThat(
+            ConnectionConfig.fromConnectionProperties(blankWithUri)
+                .getConnectorConfig()
+                .getDnsAllowedTargets())
+        .isEmpty();
+
+    // Unnamed DNS connections require at least one allowed target.
+    Properties missingTargets = new Properties();
+    missingTargets.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    IllegalArgumentException missingEx =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ConnectionConfig.fromConnectionProperties(missingTargets));
+    assertThat(missingEx).hasMessageThat().contains(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS);
+
+    // Named connector supplies its own ConnectorConfig, so JDBC property may omit allowed targets.
+    Properties namedConnectorProps = new Properties();
+    namedConnectorProps.setProperty(ConnectionConfig.ALLOYDB_NAMED_CONNECTOR, "my-connector");
+    namedConnectorProps.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    ConnectionConfig namedConfig = ConnectionConfig.fromConnectionProperties(namedConnectorProps);
+    assertThat(namedConfig.getDomainName()).isEqualTo("my-write-ep.global.alloydb-psa.goog");
+    assertThat(namedConfig.getConnectorConfig().getDnsAllowedTargets()).isEmpty();
+
+    // Malformed targets and trailing/empty commas fail validation.
+    Properties malformedProps = new Properties();
+    malformedProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    malformedProps.setProperty(ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "my-project");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(malformedProps));
+
+    Properties trailingCommaProps = new Properties();
+    trailingCommaProps.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+    trailingCommaProps.setProperty(
+        ConnectionConfig.ALLOYDB_DNS_ALLOWED_TARGETS, "projects/123456789,");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(trailingCommaProps));
+  }
+
+  @Test
+  public void testFailoverPeriodFromProps() {
+    Properties defaultProps = new Properties();
+    defaultProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    assertThat(
+            ConnectionConfig.fromConnectionProperties(defaultProps)
+                .getConnectorConfig()
+                .getFailoverPeriod())
+        .isEqualTo(Duration.ofSeconds(30));
+
+    Properties customProps = new Properties();
+    customProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    customProps.setProperty(ConnectionConfig.ALLOYDB_FAILOVER_PERIOD, "10000");
+    assertThat(
+            ConnectionConfig.fromConnectionProperties(customProps)
+                .getConnectorConfig()
+                .getFailoverPeriod())
+        .isEqualTo(Duration.ofSeconds(10));
+
+    Properties millisProps = new Properties();
+    millisProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    millisProps.setProperty(ConnectionConfig.ALLOYDB_FAILOVER_PERIOD, " 2500 ");
+    assertThat(
+            ConnectionConfig.fromConnectionProperties(millisProps)
+                .getConnectorConfig()
+                .getFailoverPeriod())
+        .isEqualTo(Duration.ofMillis(2500));
+
+    Properties blankProps = new Properties();
+    blankProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    blankProps.setProperty(ConnectionConfig.ALLOYDB_FAILOVER_PERIOD, "   ");
+    assertThat(
+            ConnectionConfig.fromConnectionProperties(blankProps)
+                .getConnectorConfig()
+                .getFailoverPeriod())
+        .isEqualTo(Duration.ofSeconds(30));
+
+    Properties disabledProps = new Properties();
+    disabledProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    disabledProps.setProperty(ConnectionConfig.ALLOYDB_FAILOVER_PERIOD, "0");
+    assertThat(
+            ConnectionConfig.fromConnectionProperties(disabledProps)
+                .getConnectorConfig()
+                .getFailoverPeriod())
+        .isEqualTo(Duration.ZERO);
+
+    Properties negativeProps = new Properties();
+    negativeProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    negativeProps.setProperty(ConnectionConfig.ALLOYDB_FAILOVER_PERIOD, "-1");
+    IllegalArgumentException negativeEx =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ConnectionConfig.fromConnectionProperties(negativeProps));
+    assertThat(negativeEx).hasMessageThat().contains(ConnectionConfig.ALLOYDB_FAILOVER_PERIOD);
+
+    Properties nonNumericProps = new Properties();
+    nonNumericProps.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    nonNumericProps.setProperty(ConnectionConfig.ALLOYDB_FAILOVER_PERIOD, "abc");
+    IllegalArgumentException nonNumericEx =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ConnectionConfig.fromConnectionProperties(nonNumericProps));
+    assertThat(nonNumericEx).hasMessageThat().contains(ConnectionConfig.ALLOYDB_FAILOVER_PERIOD);
+  }
+
+  @Test
+  public void testInstanceNameTakesPrecedenceOverPostgresHost() {
+    Properties propsWithLocalhost = new Properties();
+    propsWithLocalhost.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    propsWithLocalhost.setProperty(ConnectionConfig.POSTGRES_HOST_PROP, "localhost");
+
+    ConnectionConfig configFromLocalhost =
+        ConnectionConfig.fromConnectionProperties(propsWithLocalhost);
+    assertThat(configFromLocalhost.getInstanceName()).isEqualTo(InstanceName.parse(INSTANCE_NAME));
+    assertThat(configFromLocalhost.getDomainName()).isNull();
+
+    Properties propsWithDnsHost = new Properties();
+    propsWithDnsHost.setProperty(ConnectionConfig.ALLOYDB_INSTANCE_NAME, INSTANCE_NAME);
+    propsWithDnsHost.setProperty(
+        ConnectionConfig.POSTGRES_HOST_PROP, "my-write-ep.global.alloydb-psa.goog");
+
+    ConnectionConfig configFromDnsHost =
+        ConnectionConfig.fromConnectionProperties(propsWithDnsHost);
+    assertThat(configFromDnsHost.getInstanceName()).isEqualTo(InstanceName.parse(INSTANCE_NAME));
+    assertThat(configFromDnsHost.getDomainName()).isNull();
+  }
+
+  @Test
+  public void testFromDriverParseUrl() {
+    Properties dnsProps =
+        Driver.parseURL(
+            "jdbc:postgresql://Write-Ep.Global.AlloyDB-PSA.Goog/mydb"
+                + "?alloydbDnsAllowedTargets=projects/123456789",
+            null);
+    assertThat(dnsProps).isNotNull();
+    ConnectionConfig dnsConfig = ConnectionConfig.fromConnectionProperties(dnsProps);
+    assertThat(dnsConfig.getDomainName()).isEqualTo("write-ep.global.alloydb-psa.goog");
+    assertThat(dnsConfig.getInstanceName()).isNull();
+    assertThat(dnsConfig.getConnectorConfig().getDnsAllowedTargets())
+        .isEqualTo(Collections.singletonList("projects/123456789"));
+
+    Properties uriProps =
+        Driver.parseURL("jdbc:postgresql:///mydb?alloydbInstanceName=" + INSTANCE_NAME, null);
+    assertThat(uriProps).isNotNull();
+    ConnectionConfig uriConfig = ConnectionConfig.fromConnectionProperties(uriProps);
+    assertThat(uriConfig.getInstanceName()).isEqualTo(InstanceName.parse(INSTANCE_NAME));
+    assertThat(uriConfig.getDomainName()).isNull();
+
+    Properties hostAndUriProps =
+        Driver.parseURL(
+            "jdbc:postgresql://localhost/mydb?alloydbInstanceName=" + INSTANCE_NAME, null);
+    assertThat(hostAndUriProps).isNotNull();
+    ConnectionConfig hostAndUriConfig = ConnectionConfig.fromConnectionProperties(hostAndUriProps);
+    assertThat(hostAndUriConfig.getInstanceName()).isEqualTo(InstanceName.parse(INSTANCE_NAME));
+    assertThat(hostAndUriConfig.getDomainName()).isNull();
+  }
+
+  @Test
+  public void testBuilder_normalizesDomainName() {
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withDomainName("My-Write-Ep.Global.AlloyDB-PSA.Goog.")
+            .build();
+    assertThat(config.getDomainName()).isEqualTo("my-write-ep.global.alloydb-psa.goog");
+
+    ConnectionConfig nullDomainConfig = new ConnectionConfig.Builder().withDomainName(null).build();
+    assertThat(nullDomainConfig.getDomainName()).isNull();
+
+    ConnectionConfig emptyDomainConfig = new ConnectionConfig.Builder().withDomainName("").build();
+    assertThat(emptyDomainConfig.getDomainName()).isEmpty();
+  }
+
+  @Test
+  public void testInvalidOrMissingPostgresHostAndInstanceNameRejected() {
+    Properties localhostProps = new Properties();
+    localhostProps.setProperty(ConnectionConfig.POSTGRES_HOST_PROP, "localhost");
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(localhostProps));
+
+    Properties badHostProps = new Properties();
+    badHostProps.setProperty(ConnectionConfig.POSTGRES_HOST_PROP, "bad host");
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(badHostProps));
+
+    Properties emptyHostProps = new Properties();
+    emptyHostProps.setProperty(ConnectionConfig.POSTGRES_HOST_PROP, "");
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(emptyHostProps));
+
+    Properties missingProps = new Properties();
+    IllegalArgumentException missingEx =
+        org.junit.Assert.assertThrows(
+            IllegalArgumentException.class,
+            () -> ConnectionConfig.fromConnectionProperties(missingProps));
+    assertThat(missingEx)
+        .hasMessageThat()
+        .contains(String.format("'%s' must have format", ConnectionConfig.ALLOYDB_INSTANCE_NAME));
+
+    Properties domainInInstanceNameProps = new Properties();
+    domainInInstanceNameProps.setProperty(
+        ConnectionConfig.ALLOYDB_INSTANCE_NAME, "my-write-ep.global.alloydb-psa.goog");
+    org.junit.Assert.assertThrows(
+        IllegalArgumentException.class,
+        () -> ConnectionConfig.fromConnectionProperties(domainInInstanceNameProps));
   }
 
   @Test

@@ -18,6 +18,8 @@ package com.google.cloud.alloydb;
 
 import com.google.cloud.alloydb.v1alpha.InstanceName;
 import com.google.common.base.Preconditions;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -38,9 +40,13 @@ class ConnectionConfig {
   public static final String ALLOYDB_IP_TYPE = "alloydbIpType";
   public static final String ALLOYDB_REFRESH_STRATEGY = "alloydbRefreshStrategy";
   public static final String ALLOYDB_ENABLE_BUILTIN_TELEMETRY = "alloydbEnableBuiltinTelemetry";
+  public static final String ALLOYDB_FAILOVER_PERIOD = "alloydbFailoverPeriod";
+  public static final String ALLOYDB_DNS_ALLOWED_TARGETS = "alloydbDnsAllowedTargets";
+  public static final String POSTGRES_HOST_PROP = "PGHOST";
   public static final AuthType DEFAULT_AUTH_TYPE = AuthType.PASSWORD;
   public static final IpType DEFAULT_IP_TYPE = IpType.PRIVATE;
   private final InstanceName instanceName;
+  private final String domainName;
   private final String namedConnector;
   private final ConnectorConfig connectorConfig;
   private final AuthType authType;
@@ -48,9 +54,33 @@ class ConnectionConfig {
 
   /** Create a new ConnectionConfig from the well known JDBC Connection properties. */
   static ConnectionConfig fromConnectionProperties(Properties props) {
-    validateProperties(props);
-    final String instanceNameStr = props.getProperty(ALLOYDB_INSTANCE_NAME, "");
-    final InstanceName instanceName = InstanceName.parse(instanceNameStr);
+    final String instanceNameStr = props.getProperty(ALLOYDB_INSTANCE_NAME);
+    final String hostName = props.getProperty(POSTGRES_HOST_PROP);
+    final InstanceName instanceName;
+    final String domainName;
+    if (instanceNameStr != null && !instanceNameStr.isEmpty()) {
+      Preconditions.checkArgument(
+          InstanceName.isParsableFrom(instanceNameStr),
+          "'%s' must have format: projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>",
+          ALLOYDB_INSTANCE_NAME);
+      instanceName = InstanceName.parse(instanceNameStr);
+      domainName = null;
+    } else if (hostName != null && !hostName.isEmpty()) {
+      Preconditions.checkArgument(
+          DnsInstanceResolver.isValidDomain(hostName),
+          "JDBC URL host '%s' must be a valid DNS domain name, or '%s' must have format: "
+              + "projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>",
+          hostName,
+          ALLOYDB_INSTANCE_NAME);
+      instanceName = null;
+      domainName = DnsInstanceResolver.normalizeDomain(hostName);
+    } else {
+      throw new IllegalArgumentException(
+          String.format(
+              "'%s' must have format: projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>, "
+                  + "or a domain name must be specified in the JDBC URL host",
+              ALLOYDB_INSTANCE_NAME));
+    }
     final String namedConnector = props.getProperty(ALLOYDB_NAMED_CONNECTOR);
     final String adminServiceEndpoint = props.getProperty(ALLOYDB_ADMIN_SERVICE_ENDPOINT);
     final String universeDomain = props.getProperty(ALLOYDB_UNIVERSE_DOMAIN);
@@ -85,11 +115,53 @@ class ConnectionConfig {
           Boolean.parseBoolean(props.getProperty(ALLOYDB_ENABLE_BUILTIN_TELEMETRY));
     }
 
-    return new ConnectionConfig(
-        instanceName,
-        namedConnector,
-        authType,
-        ipType,
+    Duration failoverPeriod = null;
+    String failoverPeriodStr = props.getProperty(ALLOYDB_FAILOVER_PERIOD);
+    if (failoverPeriodStr != null && !failoverPeriodStr.trim().isEmpty()) {
+      String trimmed = failoverPeriodStr.trim();
+      long millis;
+      try {
+        millis = Long.parseLong(trimmed);
+      } catch (NumberFormatException e) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Invalid %s value: %s. Must be a non-negative integer in milliseconds.",
+                ALLOYDB_FAILOVER_PERIOD, failoverPeriodStr),
+            e);
+      }
+      if (millis < 0) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Invalid %s value: %s. Must be a non-negative integer in milliseconds.",
+                ALLOYDB_FAILOVER_PERIOD, failoverPeriodStr));
+      }
+      failoverPeriod = Duration.ofMillis(millis);
+    }
+
+    final String dnsAllowedTargetsStr = props.getProperty(ALLOYDB_DNS_ALLOWED_TARGETS);
+    final List<String> dnsAllowedTargets;
+    if (dnsAllowedTargetsStr != null && !dnsAllowedTargetsStr.trim().isEmpty()) {
+      String[] parts = dnsAllowedTargetsStr.split(",", -1);
+      List<String> parsedTargets = new ArrayList<>(parts.length);
+      for (String part : parts) {
+        parsedTargets.add(part.trim());
+      }
+      DnsAllowlist.parse(parsedTargets);
+      dnsAllowedTargets = Collections.unmodifiableList(parsedTargets);
+    } else {
+      dnsAllowedTargets = Collections.emptyList();
+    }
+    if (domainName != null
+        && (namedConnector == null || namedConnector.isEmpty())
+        && dnsAllowedTargets.isEmpty()) {
+      throw new IllegalArgumentException(
+          String.format(
+              "Connecting via DNS domain name '%s' requires at least one allowed target in '%s'"
+                  + " (or specify '%s')",
+              domainName, ALLOYDB_DNS_ALLOWED_TARGETS, ALLOYDB_INSTANCE_NAME));
+    }
+
+    ConnectorConfig.Builder connectorConfigBuilder =
         new ConnectorConfig.Builder()
             .withTargetPrincipal(targetPrincipal)
             .withDelegates(delegates)
@@ -99,7 +171,13 @@ class ConnectionConfig {
             .withQuotaProject(quotaProject)
             .withRefreshStrategy(refreshStrategy)
             .withEnableBuiltinTelemetry(enableBuiltinTelemetry)
-            .build());
+            .withDnsAllowedTargets(dnsAllowedTargets);
+    if (failoverPeriod != null) {
+      connectorConfigBuilder.withFailoverPeriod(failoverPeriod);
+    }
+
+    return new ConnectionConfig(
+        instanceName, domainName, namedConnector, authType, ipType, connectorConfigBuilder.build());
   }
 
   @Override
@@ -112,6 +190,7 @@ class ConnectionConfig {
     }
     ConnectionConfig config = (ConnectionConfig) o;
     return Objects.equals(instanceName, config.instanceName)
+        && Objects.equals(domainName, config.domainName)
         && Objects.equals(namedConnector, config.namedConnector)
         && Objects.equals(ipType, config.ipType)
         && Objects.equals(connectorConfig, config.connectorConfig);
@@ -119,24 +198,18 @@ class ConnectionConfig {
 
   @Override
   public int hashCode() {
-    return Objects.hash(instanceName, namedConnector, ipType, connectorConfig);
-  }
-
-  private static void validateProperties(Properties props) {
-    final String instanceNameStr = props.getProperty(ALLOYDB_INSTANCE_NAME, "");
-    Preconditions.checkArgument(
-        InstanceName.isParsableFrom(instanceNameStr),
-        "'%s' must have format: projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>",
-        ALLOYDB_INSTANCE_NAME);
+    return Objects.hash(instanceName, domainName, namedConnector, ipType, connectorConfig);
   }
 
   private ConnectionConfig(
       InstanceName instanceName,
+      String domainName,
       String namedConnector,
       AuthType authType,
       IpType ipType,
       ConnectorConfig connectorConfig) {
     this.instanceName = instanceName;
+    this.domainName = domainName;
     this.namedConnector = namedConnector;
     this.connectorConfig = connectorConfig;
     this.authType = authType;
@@ -145,11 +218,25 @@ class ConnectionConfig {
 
   /** Creates a new instance of the ConnectionConfig with an updated connectorConfig. */
   ConnectionConfig withConnectorConfig(ConnectorConfig config) {
-    return new ConnectionConfig(instanceName, namedConnector, authType, ipType, config);
+    return new ConnectionConfig(instanceName, domainName, namedConnector, authType, ipType, config);
+  }
+
+  /**
+   * Creates a new instance of the ConnectionConfig keyed by {@code resolvedInstanceName}, clearing
+   * any DNS {@code domainName} so the connection info cache is keyed solely by canonical instance
+   * URI.
+   */
+  ConnectionConfig withResolvedInstance(InstanceName resolvedInstanceName) {
+    return new ConnectionConfig(
+        resolvedInstanceName, null, namedConnector, authType, ipType, connectorConfig);
   }
 
   InstanceName getInstanceName() {
     return instanceName;
+  }
+
+  String getDomainName() {
+    return domainName;
   }
 
   String getNamedConnector() {
@@ -171,6 +258,7 @@ class ConnectionConfig {
   /** The builder for the ConnectionConfig. */
   static class Builder {
     private InstanceName instanceName;
+    private String domainName;
     private String namedConnector;
     private ConnectorConfig connectorConfig = new ConnectorConfig.Builder().build();
     private AuthType authType = DEFAULT_AUTH_TYPE;
@@ -178,6 +266,14 @@ class ConnectionConfig {
 
     Builder withInstanceName(InstanceName instanceName) {
       this.instanceName = instanceName;
+      return this;
+    }
+
+    Builder withDomainName(String domainName) {
+      this.domainName =
+          (domainName != null && !domainName.isEmpty())
+              ? DnsInstanceResolver.normalizeDomain(domainName)
+              : domainName;
       return this;
     }
 
@@ -202,7 +298,8 @@ class ConnectionConfig {
     }
 
     ConnectionConfig build() {
-      return new ConnectionConfig(instanceName, namedConnector, authType, ipType, connectorConfig);
+      return new ConnectionConfig(
+          instanceName, domainName, namedConnector, authType, ipType, connectorConfig);
     }
   }
 }
