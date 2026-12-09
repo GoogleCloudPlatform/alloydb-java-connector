@@ -37,8 +37,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import javax.net.ssl.SSLException;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -57,6 +56,9 @@ public class ConnectorTest {
   static ListeningScheduledExecutorService defaultExecutor;
   private static FakeSslServer sslServer;
 
+  /** Every connector a test builds, so that {@link #after} closes it. */
+  private final List<Connector> connectors = new ArrayList<>();
+
   @BeforeClass
   public static void beforeClass() throws Exception {
     defaultExecutor = MoreExecutors.listeningDecorator(Executors.newScheduledThreadPool(8));
@@ -65,9 +67,18 @@ public class ConnectorTest {
   }
 
   @After
-  public void after() {
-    // The SSL server is shared by every test in this class, so undo any per-test configuration.
-    sslServer.succeedMetadataExchange();
+  public void after() throws IOException {
+    try {
+      // A connector left open keeps its connection info cache and its metric recorders, and the
+      // socket-tracker task that counting a connection schedules on the shared executor.
+      for (Connector connector : connectors) {
+        connector.close();
+      }
+    } finally {
+      connectors.clear();
+      // The SSL server is shared by every test in this class, so undo any per-test configuration.
+      sslServer.succeedMetadataExchange();
+    }
   }
 
   @AfterClass
@@ -79,8 +90,7 @@ public class ConnectorTest {
   @Test
   public void create_successfulPrivateConnection() throws IOException {
     MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
-    ConnectionConfig config =
-        new ConnectionConfig.Builder().withInstanceName(InstanceName.parse(INSTANCE_NAME)).build();
+    ConnectionConfig config = newTelemetryDisabledConfig();
     Connector connector = newConnector(config.getConnectorConfig(), mock);
 
     Socket socket = connector.connect(config);
@@ -114,8 +124,7 @@ public class ConnectorTest {
   public void create_throwsTerminalException() {
     MockAlloyDBAdminGrpc mock =
         new MockAlloyDBAdminGrpc(Code.NOT_FOUND.getNumber(), ERROR_MESSAGE_NOT_FOUND);
-    ConnectionConfig config =
-        new ConnectionConfig.Builder().withInstanceName(InstanceName.parse(INSTANCE_NAME)).build();
+    ConnectionConfig config = newTelemetryDisabledConfig();
     Connector connector = newConnector(config.getConnectorConfig(), mock);
 
     TerminalException ex = assertThrows(TerminalException.class, () -> connector.connect(config));
@@ -191,6 +200,113 @@ public class ConnectorTest {
     assertThat(recorder.dialStatuses).containsExactly(TelemetryAttributes.DIAL_TLS_ERROR);
   }
 
+  @Test
+  public void connect_returnsThePlainSocket_whenMetricsAreDisabled() throws IOException {
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectionConfig config = newTelemetryDisabledConfig();
+    Connector connector = newConnector(config.getConnectorConfig(), mock);
+
+    Socket socket = connector.connect(config);
+
+    // An application that has opted out of telemetry pays nothing on its reads and writes.
+    assertThat(socket).isNotInstanceOf(InstrumentedSocket.class);
+    socket.close();
+  }
+
+  @Test
+  public void connect_countsTheConnection_whenMetricsAreEnabled() throws Exception {
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectionConfig config =
+        new ConnectionConfig.Builder().withInstanceName(InstanceName.parse(INSTANCE_NAME)).build();
+    RecordingMetricRecorder recorder = new RecordingMetricRecorder();
+    recorder.enabled = true;
+    Connector connector =
+        newConnector(
+            config.getConnectorConfig(),
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            recorder);
+
+    Socket socket = connector.connect(config);
+
+    assertThat(socket).isInstanceOf(InstrumentedSocket.class);
+    assertThat(recorder.openConnections.get()).isEqualTo(1);
+    assertThat(recorder.closedConnections.get()).isEqualTo(0);
+
+    assertThat(readLine(socket)).isEqualTo(SERVER_MESSAGE);
+    socket.close();
+
+    assertThat(recorder.closedConnections.get()).isEqualTo(1);
+    assertThat(recorder.bytesRx.get()).isAtLeast(SERVER_MESSAGE.length());
+  }
+
+  /**
+   * A metric recorder that throws is not a failed dial. The connector's own dial exceptions are
+   * unchecked, so recording the success inside the handlers that classify a failure let a broken
+   * recorder be counted as a failed dial and force a needless refresh of connection info that was
+   * perfectly good.
+   */
+  @Test
+  public void connect_doesNotRecordAFailedDial_whenRecordingTheSuccessThrows() throws Exception {
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectionConfig config =
+        new ConnectionConfig.Builder().withInstanceName(InstanceName.parse(INSTANCE_NAME)).build();
+    StubConnectionInfoCache stubConnectionInfoCache = newStubConnectionInfoCache("127.0.0.1");
+    RecordingMetricRecorder recorder = new RecordingMetricRecorder();
+    recorder.failDialLatency = true;
+    Connector connector =
+        newConnector(
+            config.getConnectorConfig(),
+            mock,
+            new StubConnectionInfoCacheFactory(stubConnectionInfoCache),
+            recorder);
+
+    assertThrows(MetadataExchangeException.class, () -> connector.connect(config));
+
+    // The dial itself succeeded, so that is what it is recorded as, exactly once.
+    assertThat(recorder.dialStatuses).containsExactly(TelemetryAttributes.DIAL_SUCCESS);
+    assertThat(stubConnectionInfoCache.hasForceRefreshed()).isFalse();
+  }
+
+  @Test
+  public void connect_schedulesTheSocketTracker_onlyOnceThereIsAConnectionToReap()
+      throws Exception {
+    ScheduledThreadPoolExecutor raw =
+        (ScheduledThreadPoolExecutor) Executors.newScheduledThreadPool(2);
+    // The stub cache schedules no refresh, so the socket tracker is the only thing that can put a
+    // task on this executor.
+    ConnectionInfoCacheFactory connectionInfoCacheFactory =
+        new StubConnectionInfoCacheFactory(newStubConnectionInfoCache("127.0.0.1"));
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectionConfig config =
+        new ConnectionConfig.Builder().withInstanceName(InstanceName.parse(INSTANCE_NAME)).build();
+    RecordingMetricRecorder recorder = new RecordingMetricRecorder();
+    try {
+      Connector connector =
+          newConnector(
+              config.getConnectorConfig(),
+              mock,
+              connectionInfoCacheFactory,
+              recorderFor(recorder),
+              MoreExecutors.listeningDecorator(raw));
+
+      // An application that has opted out of telemetry has nothing to report, so it must not pay a
+      // repeating task on the executor it shares with certificate refresh.
+      Socket plain = connector.connect(config);
+      plain.close();
+      assertThat(raw.getQueue()).isEmpty();
+
+      recorder.enabled = true;
+      Socket counted = connector.connect(config);
+
+      // The first connection that can be abandoned is what the reaper exists for.
+      assertThat(raw.getQueue()).isNotEmpty();
+      counted.close();
+    } finally {
+      raw.shutdownNow();
+    }
+  }
+
   private StubConnectionInfoCache newStubConnectionInfoCache(String ipAddress) throws Exception {
     return newStubConnectionInfoCache(ipAddress, TestCertificates.INSTANCE.getRootCertificate());
   }
@@ -218,6 +334,18 @@ public class ConnectorTest {
     return stubConnectionInfoCache;
   }
 
+  /**
+   * Returns a config with built-in telemetry turned off, so that a test exercising the connection
+   * path alone does not stand up a Cloud Monitoring exporter.
+   */
+  private ConnectionConfig newTelemetryDisabledConfig() {
+    return new ConnectionConfig.Builder()
+        .withInstanceName(InstanceName.parse(INSTANCE_NAME))
+        .withConnectorConfig(
+            new ConnectorConfig.Builder().withEnableBuiltinTelemetry(false).build())
+        .build();
+  }
+
   private Connector newConnector(ConnectorConfig config, MockAlloyDBAdminGrpc mock) {
     return newConnector(
         config, mock, new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD));
@@ -228,9 +356,13 @@ public class ConnectorTest {
       MockAlloyDBAdminGrpc mock,
       ConnectionInfoCacheFactory connectionInfoCacheFactory,
       MetricRecorder metricRecorder) {
+    return newConnector(config, mock, connectionInfoCacheFactory, recorderFor(metricRecorder));
+  }
+
+  private ConcurrentHashMap<InstanceName, MetricRecorder> recorderFor(MetricRecorder recorder) {
     ConcurrentHashMap<InstanceName, MetricRecorder> recorders = new ConcurrentHashMap<>();
-    recorders.put(InstanceName.parse(INSTANCE_NAME), metricRecorder);
-    return newConnector(config, mock, connectionInfoCacheFactory, recorders);
+    recorders.put(InstanceName.parse(INSTANCE_NAME), recorder);
+    return recorders;
   }
 
   private Connector newConnector(
@@ -245,81 +377,44 @@ public class ConnectorTest {
       MockAlloyDBAdminGrpc mock,
       ConnectionInfoCacheFactory connectionInfoCacheFactory,
       ConcurrentHashMap<InstanceName, MetricRecorder> metricRecorders) {
+    return newConnector(config, mock, connectionInfoCacheFactory, metricRecorders, defaultExecutor);
+  }
+
+  private Connector newConnector(
+      ConnectorConfig config,
+      MockAlloyDBAdminGrpc mock,
+      ConnectionInfoCacheFactory connectionInfoCacheFactory,
+      ConcurrentHashMap<InstanceName, MetricRecorder> metricRecorders,
+      ListeningScheduledExecutorService executor) {
     CredentialFactoryProvider stubCredentialFactoryProvider =
         new CredentialFactoryProvider(new StubCredentialFactory());
     CredentialFactory instanceCredentialFactory =
         stubCredentialFactoryProvider.getInstanceCredentialFactory(config);
     ConnectionInfoRepositoryFactory connectionInfoRepositoryFactory =
-        new StubConnectionInfoRepositoryFactory(defaultExecutor, mock);
+        new StubConnectionInfoRepositoryFactory(executor, mock);
     ConnectionInfoRepository connectionInfoRepository =
         connectionInfoRepositoryFactory.create(instanceCredentialFactory, config);
     AccessTokenSupplier accessTokenSupplier =
         new DefaultAccessTokenSupplier(instanceCredentialFactory);
 
-    return new Connector(
-        config,
-        defaultExecutor,
-        connectionInfoRepository,
-        TestCertificates.INSTANCE.getClientKey(),
-        connectionInfoCacheFactory,
-        new ConcurrentHashMap<>(),
-        accessTokenSupplier,
-        USER_AGENT,
-        metricRecorders);
+    Connector connector =
+        new Connector(
+            config,
+            executor,
+            connectionInfoRepository,
+            TestCertificates.INSTANCE.getClientKey(),
+            connectionInfoCacheFactory,
+            new ConcurrentHashMap<>(),
+            accessTokenSupplier,
+            USER_AGENT,
+            metricRecorders);
+    connectors.add(connector);
+    return connector;
   }
 
   private String readLine(Socket socket) throws IOException {
     BufferedReader bufferedReader =
         new BufferedReader(new InputStreamReader(socket.getInputStream(), UTF_8));
     return bufferedReader.readLine();
-  }
-
-  private static final class RecordingMetricRecorder implements MetricRecorder {
-
-    boolean enabled;
-    final List<String> dialStatuses = new ArrayList<>();
-    final AtomicInteger openConnections = new AtomicInteger();
-    final AtomicInteger closedConnections = new AtomicInteger();
-    final AtomicLong bytesRx = new AtomicLong();
-    final AtomicLong bytesTx = new AtomicLong();
-
-    @Override
-    public boolean isEnabled() {
-      return enabled;
-    }
-
-    @Override
-    public void shutdown() {}
-
-    @Override
-    public void recordDialCount(TelemetryAttributes attrs) {
-      dialStatuses.add(attrs.getDialStatus());
-    }
-
-    @Override
-    public void recordDialLatency(double latencyMs) {}
-
-    @Override
-    public void recordOpenConnection(TelemetryAttributes attrs) {
-      openConnections.incrementAndGet();
-    }
-
-    @Override
-    public void recordClosedConnection(TelemetryAttributes attrs) {
-      closedConnections.incrementAndGet();
-    }
-
-    @Override
-    public void recordBytesRx(long count) {
-      bytesRx.addAndGet(count);
-    }
-
-    @Override
-    public void recordBytesTx(long count) {
-      bytesTx.addAndGet(count);
-    }
-
-    @Override
-    public void recordRefreshCount(TelemetryAttributes attrs) {}
   }
 }

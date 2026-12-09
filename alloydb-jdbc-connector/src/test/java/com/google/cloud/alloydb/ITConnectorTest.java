@@ -23,6 +23,7 @@ import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import java.io.IOException;
 import java.net.ConnectException;
+import java.net.Socket;
 import java.security.KeyPair;
 import java.security.cert.CertificateException;
 import java.time.Instant;
@@ -78,7 +79,7 @@ public class ITConnectorTest {
 
   @Test
   public void testConnect_createsSocketConnection() throws IOException {
-    SSLSocket socket = null;
+    Socket socket = null;
     ConnectionConfig config =
         new ConnectionConfig.Builder().withInstanceName(InstanceName.parse(instanceName)).build();
     try {
@@ -93,7 +94,7 @@ public class ITConnectorTest {
               accessTokenSupplier,
               USER_AGENT);
 
-      socket = (SSLSocket) connector.connect(config);
+      socket = connector.connect(config);
 
       assertThat(socket.getKeepAlive()).isTrue();
       assertThat(socket.getTcpNoDelay()).isTrue();
@@ -125,6 +126,11 @@ public class ITConnectorTest {
         new ConnectionConfig.Builder()
             .withInstanceName(InstanceName.parse(instanceName))
             .withTlsProvider(TlsProvider.CONSCRYPT)
+            // With built-in telemetry on, the connector wraps the socket in an
+            // InstrumentedSocket, which is a plain Socket. Turn it off so the connector hands
+            // back the SSLSocket itself and the TLS session can be inspected.
+            .withConnectorConfig(
+                new ConnectorConfig.Builder().withEnableBuiltinTelemetry(false).build())
             .build();
     try {
       Connector connector =
@@ -170,7 +176,7 @@ public class ITConnectorTest {
             TestCertificates.INSTANCE.getRootCertificate()));
     StubConnectionInfoCacheFactory connectionInfoCacheFactory =
         new StubConnectionInfoCacheFactory(stubConnectionInfoCache);
-    SSLSocket socket = null;
+    Socket socket = null;
     ConnectionConfig config =
         new ConnectionConfig.Builder().withInstanceName(InstanceName.parse(instanceName)).build();
 
@@ -185,7 +191,7 @@ public class ITConnectorTest {
               new ConcurrentHashMap<>(),
               accessTokenSupplier,
               USER_AGENT);
-      socket = (SSLSocket) connector.connect(config);
+      socket = connector.connect(config);
     } catch (ConnectException ignore) {
       // The socket connect will fail because it's trying to connect to localhost with TLS certs.
       // So ignore the exception here.
