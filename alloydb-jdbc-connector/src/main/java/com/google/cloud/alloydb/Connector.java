@@ -45,6 +45,7 @@ class Connector {
   private final ConcurrentHashMap<ConnectionConfig, ConnectionInfoCache> instances;
   private final ConnectorConfig config;
   private final AccessTokenSupplier accessTokenSupplier;
+  private final CredentialFactory credentialFactory;
   private final String userAgents;
   private final String clientUid;
   private final ConcurrentHashMap<InstanceName, MetricRecorder> metricRecorders;
@@ -63,6 +64,7 @@ class Connector {
       ConnectionInfoCacheFactory connectionInfoCacheFactory,
       ConcurrentHashMap<ConnectionConfig, ConnectionInfoCache> instances,
       AccessTokenSupplier accessTokenSupplier,
+      CredentialFactory credentialFactory,
       String userAgents) {
     this(
         config,
@@ -72,6 +74,7 @@ class Connector {
         connectionInfoCacheFactory,
         instances,
         accessTokenSupplier,
+        credentialFactory,
         userAgents,
         new ConcurrentHashMap<>());
   }
@@ -89,6 +92,7 @@ class Connector {
       ConnectionInfoCacheFactory connectionInfoCacheFactory,
       ConcurrentHashMap<ConnectionConfig, ConnectionInfoCache> instances,
       AccessTokenSupplier accessTokenSupplier,
+      CredentialFactory credentialFactory,
       String userAgents,
       ConcurrentHashMap<InstanceName, MetricRecorder> metricRecorders) {
     this.config = config;
@@ -98,6 +102,7 @@ class Connector {
     this.connectionInfoCacheFactory = connectionInfoCacheFactory;
     this.instances = instances;
     this.accessTokenSupplier = accessTokenSupplier;
+    this.credentialFactory = credentialFactory;
     this.userAgents = userAgents;
     this.clientUid = UUID.randomUUID().toString();
     this.metricRecorders = metricRecorders;
@@ -284,7 +289,8 @@ class Connector {
     // discard the loser of any race instead.
     MetricRecorder created =
         MetricRecorderFactory.newMetricRecorder(
-            this.config.isEnableBuiltinTelemetry(),
+            this.config.isEnableBuiltinTelemetry()
+                && MetricRecorderFactory.isBuiltinTelemetrySupported(this.config),
             () -> getMetricExporter(instanceName.getProject()),
             instanceName.getProject(),
             instanceName.getLocation(),
@@ -312,7 +318,9 @@ class Connector {
     // As with the recorders above, building an exporter stands up a gRPC channel, which is far too
     // much work to do inside computeIfAbsent while holding a bin lock. Build it outside the map and
     // discard the loser of any race instead.
-    MetricExporter created = CloudMonitoringMetricRecorder.newExporter(projectId);
+    MetricExporter created =
+        CloudMonitoringMetricRecorder.newExporter(
+            projectId, credentialFactory.create(), config.getQuotaProject());
     MetricExporter raced = metricExporters.putIfAbsent(projectId, created);
     if (raced != null) {
       created.shutdown();

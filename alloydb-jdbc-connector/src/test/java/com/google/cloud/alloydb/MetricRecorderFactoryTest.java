@@ -42,6 +42,48 @@ public class MetricRecorderFactoryTest {
   }
 
   @Test
+  public void testBuiltinTelemetrySupportedInTheDefaultUniverse() {
+    assertThat(MetricRecorderFactory.isBuiltinTelemetrySupported(null, null, null)).isTrue();
+    assertThat(MetricRecorderFactory.isBuiltinTelemetrySupported("", "", "")).isTrue();
+    assertThat(MetricRecorderFactory.isBuiltinTelemetrySupported("googleapis.com", null, null))
+        .isTrue();
+    assertThat(MetricRecorderFactory.isBuiltinTelemetrySupported(null, "googleapis.com", null))
+        .isTrue();
+    assertThat(
+            MetricRecorderFactory.isBuiltinTelemetrySupported(
+                null, null, "alloydb.googleapis.com:443"))
+        .isTrue();
+    assertThat(
+            MetricRecorderFactory.isBuiltinTelemetrySupported(
+                null, null, "https://staging-alloydb.sandbox.googleapis.com/"))
+        .isTrue();
+  }
+
+  @Test
+  public void testBuiltinTelemetryNotSupportedOutsideTheDefaultUniverse() {
+    assertThat(MetricRecorderFactory.isBuiltinTelemetrySupported("test-universe.test", null, null))
+        .isFalse();
+    // The environment variable applies when no universe domain is configured, as it does for the
+    // AlloyDB Admin API client.
+    assertThat(MetricRecorderFactory.isBuiltinTelemetrySupported(null, "test-universe.test", null))
+        .isFalse();
+    assertThat(
+            MetricRecorderFactory.isBuiltinTelemetrySupported(
+                "test-universe.test", "googleapis.com", null))
+        .isFalse();
+    assertThat(
+            MetricRecorderFactory.isBuiltinTelemetrySupported(
+                "googleapis.com", null, "alloydb.test-universe.test:443"))
+        .isFalse();
+    assertThat(MetricRecorderFactory.isBuiltinTelemetrySupported(null, null, "localhost:8080"))
+        .isFalse();
+    assertThat(
+            MetricRecorderFactory.isBuiltinTelemetrySupported(
+                null, null, "alloydb.notgoogleapis.com:443"))
+        .isFalse();
+  }
+
+  @Test
   public void testExporterFailureFallsBackToNullRecorder() {
     // Telemetry never blocks a connection, so a failure to build the exporter must be swallowed in
     // favor of a no-op recorder.

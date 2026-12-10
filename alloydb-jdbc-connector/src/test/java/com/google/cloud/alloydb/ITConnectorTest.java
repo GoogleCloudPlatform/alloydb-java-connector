@@ -46,6 +46,7 @@ public class ITConnectorTest {
   private ConnectionInfoRepository connectionInfoRepo;
   private CredentialFactoryProvider credentialFactoryProvider;
   private AccessTokenSupplier accessTokenSupplier;
+  private CredentialFactory credentialFactory;
   private static final String USER_AGENT = "integration tests";
 
   @Before
@@ -61,6 +62,7 @@ public class ITConnectorTest {
         new DefaultConnectionInfoRepositoryFactory(executor, USER_AGENT);
     connectionInfoRepo = connectionInfoRepositoryFactory.create(instanceCredentialFactory, config);
     accessTokenSupplier = new DefaultAccessTokenSupplier(instanceCredentialFactory);
+    credentialFactory = instanceCredentialFactory;
   }
 
   @After
@@ -92,6 +94,7 @@ public class ITConnectorTest {
               new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
               new ConcurrentHashMap<>(),
               accessTokenSupplier,
+              credentialFactory,
               USER_AGENT);
 
       socket = connector.connect(config);
@@ -142,6 +145,7 @@ public class ITConnectorTest {
               new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
               new ConcurrentHashMap<>(),
               accessTokenSupplier,
+              credentialFactory,
               USER_AGENT);
 
       socket = (SSLSocket) connector.connect(config);
@@ -190,6 +194,7 @@ public class ITConnectorTest {
               connectionInfoCacheFactory,
               new ConcurrentHashMap<>(),
               accessTokenSupplier,
+              credentialFactory,
               USER_AGENT);
       socket = connector.connect(config);
     } catch (ConnectException ignore) {
@@ -233,6 +238,7 @@ public class ITConnectorTest {
             connectionInfoCacheFactory,
             new ConcurrentHashMap<>(),
             accessTokenSupplier,
+            credentialFactory,
             USER_AGENT);
 
     assertThat(a)
@@ -245,6 +251,7 @@ public class ITConnectorTest {
                 connectionInfoCacheFactory,
                 new ConcurrentHashMap<>(),
                 accessTokenSupplier,
+                credentialFactory,
                 USER_AGENT));
 
     assertThat(a)
@@ -257,6 +264,7 @@ public class ITConnectorTest {
                 connectionInfoCacheFactory,
                 new ConcurrentHashMap<>(),
                 accessTokenSupplier,
+                credentialFactory,
                 USER_AGENT));
 
     assertThat(a)
@@ -269,6 +277,7 @@ public class ITConnectorTest {
                 connectionInfoCacheFactory,
                 new ConcurrentHashMap<>(),
                 accessTokenSupplier,
+                credentialFactory,
                 USER_AGENT));
 
     assertThat(a)
@@ -281,6 +290,7 @@ public class ITConnectorTest {
                 connectionInfoCacheFactory,
                 new ConcurrentHashMap<>(),
                 accessTokenSupplier,
+                credentialFactory,
                 USER_AGENT));
 
     assertThat(a)
@@ -293,6 +303,7 @@ public class ITConnectorTest {
                 new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD), // Different
                 new ConcurrentHashMap<>(),
                 accessTokenSupplier,
+                credentialFactory,
                 USER_AGENT));
 
     assertThat(a)
@@ -305,6 +316,7 @@ public class ITConnectorTest {
                 connectionInfoCacheFactory,
                 new ConcurrentHashMap<>(),
                 null, // Different
+                credentialFactory,
                 USER_AGENT));
 
     assertThat(a)
@@ -317,6 +329,7 @@ public class ITConnectorTest {
                 connectionInfoCacheFactory,
                 new ConcurrentHashMap<>(),
                 accessTokenSupplier,
+                credentialFactory,
                 null)); // Different
   }
 
@@ -337,6 +350,7 @@ public class ITConnectorTest {
             connectionInfoCacheFactory,
             instances,
             accessTokenSupplier,
+            credentialFactory,
             USER_AGENT);
 
     assertThat(a.hashCode())
@@ -349,6 +363,7 @@ public class ITConnectorTest {
                 connectionInfoCacheFactory,
                 instances,
                 accessTokenSupplier,
+                credentialFactory,
                 USER_AGENT));
   }
 }
