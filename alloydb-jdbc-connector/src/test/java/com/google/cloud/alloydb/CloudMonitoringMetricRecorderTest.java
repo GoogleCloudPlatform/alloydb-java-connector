@@ -18,6 +18,10 @@ package com.google.cloud.alloydb;
 
 import static com.google.common.truth.Truth.assertThat;
 
+import com.google.api.gax.core.FixedCredentialsProvider;
+import com.google.auth.oauth2.AccessToken;
+import com.google.auth.oauth2.GoogleCredentials;
+import com.google.cloud.monitoring.v3.MetricServiceSettings;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.metrics.Aggregation;
 import io.opentelemetry.sdk.metrics.InstrumentType;
@@ -103,6 +107,39 @@ public class CloudMonitoringMetricRecorderTest {
     assertThat(exporter.names).contains(CloudMonitoringMetricRecorder.DIAL_COUNT);
     assertThat(exporter.names.stream().filter(name -> name.startsWith("otel.")).toArray())
         .isEmpty();
+  }
+
+  @Test
+  public void testMetricServiceSettingsUseTheConnectorCredentials() throws Exception {
+    GoogleCredentials credentials =
+        GoogleCredentials.create(AccessToken.newBuilder().setTokenValue("token").build());
+    FixedCredentialsProvider credentialsProvider = FixedCredentialsProvider.create(credentials);
+
+    MetricServiceSettings settings =
+        CloudMonitoringMetricRecorder.newMetricServiceSettings(
+            credentialsProvider, "quota-project");
+
+    // Never fall back to Application Default Credentials.
+    assertThat(settings.getCredentialsProvider()).isSameInstanceAs(credentialsProvider);
+    assertThat(settings.getCredentialsProvider().getCredentials()).isSameInstanceAs(credentials);
+    assertThat(settings.getQuotaProjectId()).isEqualTo("quota-project");
+    // Pinned to the default universe, whatever GOOGLE_CLOUD_UNIVERSE_DOMAIN says.
+    assertThat(settings.getUniverseDomain()).isEqualTo("googleapis.com");
+    assertThat(settings.getEndpoint()).isEqualTo("monitoring.googleapis.com:443");
+  }
+
+  @Test
+  public void testMetricServiceSettingsWithoutQuotaProject() throws Exception {
+    FixedCredentialsProvider credentialsProvider =
+        FixedCredentialsProvider.create(
+            GoogleCredentials.create(AccessToken.newBuilder().setTokenValue("token").build()));
+
+    MetricServiceSettings settings =
+        CloudMonitoringMetricRecorder.newMetricServiceSettings(credentialsProvider, null);
+
+    assertThat(settings.getCredentialsProvider()).isSameInstanceAs(credentialsProvider);
+    assertThat(settings.getQuotaProjectId()).isNull();
+    assertThat(settings.getUniverseDomain()).isEqualTo("googleapis.com");
   }
 
   private static final class CountingExporter implements MetricExporter {

@@ -18,6 +18,7 @@ package com.google.cloud.alloydb;
 
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import java.io.IOException;
+import java.util.Locale;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -25,6 +26,9 @@ import org.slf4j.LoggerFactory;
 class MetricRecorderFactory {
 
   private static final Logger logger = LoggerFactory.getLogger(MetricRecorderFactory.class);
+
+  /** The environment variable the Google Cloud client libraries read the universe domain from. */
+  static final String UNIVERSE_DOMAIN_ENV = "GOOGLE_CLOUD_UNIVERSE_DOMAIN";
 
   /**
    * Supplies the Cloud Monitoring exporter shared by every instance in a project. It is a supplier
@@ -64,6 +68,64 @@ class MetricRecorderFactory {
       logger.debug("Built-in metrics exporter failed to initialize.", t);
       return new NullMetricRecorder();
     }
+  }
+
+  /**
+   * Reports whether built-in metrics may be exported for a connector with {@code config}. Built-in
+   * metrics are only supported in the default universe (googleapis.com), as in the Go and Python
+   * connectors: the Cloud Monitoring exporter always targets monitoring.googleapis.com, so a
+   * connector configured for another universe must never send it credentials or metadata.
+   */
+  static boolean isBuiltinTelemetrySupported(ConnectorConfig config) {
+    return isBuiltinTelemetrySupported(
+        config.getUniverseDomain(),
+        System.getenv(UNIVERSE_DOMAIN_ENV),
+        config.getAdminServiceEndpoint());
+  }
+
+  /**
+   * Resolves the universe the way the AlloyDB Admin API client does: the configured universe
+   * domain, else the GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable, else googleapis.com. A
+   * custom admin API endpoint outside googleapis.com also disables metrics, since it indicates that
+   * the connector does not target the default universe. Visible for testing.
+   */
+  static boolean isBuiltinTelemetrySupported(
+      String universeDomain, String envUniverseDomain, String adminServiceEndpoint) {
+    String universe = universeDomain;
+    if (isNullOrEmpty(universe)) {
+      universe = envUniverseDomain;
+    }
+    if (!isNullOrEmpty(universe)
+        && !CloudMonitoringMetricRecorder.DEFAULT_UNIVERSE_DOMAIN.equals(universe)) {
+      return false;
+    }
+    return isNullOrEmpty(adminServiceEndpoint) || isDefaultUniverseEndpoint(adminServiceEndpoint);
+  }
+
+  /**
+   * Reports whether {@code endpoint}, given as host[:port] or as a URL, is googleapis.com or one of
+   * its subdomains.
+   */
+  private static boolean isDefaultUniverseEndpoint(String endpoint) {
+    String host = endpoint.trim().toLowerCase(Locale.ROOT);
+    int scheme = host.indexOf("://");
+    if (scheme >= 0) {
+      host = host.substring(scheme + 3);
+    }
+    int path = host.indexOf('/');
+    if (path >= 0) {
+      host = host.substring(0, path);
+    }
+    int port = host.lastIndexOf(':');
+    if (port >= 0) {
+      host = host.substring(0, port);
+    }
+    String domain = CloudMonitoringMetricRecorder.DEFAULT_UNIVERSE_DOMAIN;
+    return host.equals(domain) || host.endsWith("." + domain);
+  }
+
+  private static boolean isNullOrEmpty(String s) {
+    return s == null || s.isEmpty();
   }
 
   private MetricRecorderFactory() {}

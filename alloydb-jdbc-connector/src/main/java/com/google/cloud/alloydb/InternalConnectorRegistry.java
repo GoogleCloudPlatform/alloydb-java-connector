@@ -244,6 +244,7 @@ enum InternalConnectorRegistry implements Closeable {
         new DefaultConnectionInfoCacheFactory(config.getRefreshStrategy()),
         new ConcurrentHashMap<>(),
         accessTokenSupplier,
+        instanceCredentialFactory,
         getUserAgents());
   }
 

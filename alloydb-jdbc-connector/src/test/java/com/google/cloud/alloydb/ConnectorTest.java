@@ -213,6 +213,38 @@ public class ConnectorTest {
     socket.close();
   }
 
+  /**
+   * The Cloud Monitoring exporter always targets the default universe, so a connector configured
+   * for any other universe must not build one, even with built-in telemetry left on.
+   */
+  @Test
+  public void connect_disablesMetrics_outsideTheDefaultUniverse() throws IOException {
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectionConfig config =
+        new ConnectionConfig.Builder()
+            .withInstanceName(InstanceName.parse(INSTANCE_NAME))
+            .withConnectorConfig(
+                new ConnectorConfig.Builder()
+                    .withEnableBuiltinTelemetry(true)
+                    .withUniverseDomain("test-universe.test")
+                    .build())
+            .build();
+    ConcurrentHashMap<InstanceName, MetricRecorder> recorders = new ConcurrentHashMap<>();
+    Connector connector =
+        newConnector(
+            config.getConnectorConfig(),
+            mock,
+            new DefaultConnectionInfoCacheFactory(RefreshStrategy.REFRESH_AHEAD),
+            recorders);
+
+    Socket socket = connector.connect(config);
+
+    assertThat(socket).isNotInstanceOf(InstrumentedSocket.class);
+    assertThat(recorders.get(InstanceName.parse(INSTANCE_NAME)))
+        .isInstanceOf(NullMetricRecorder.class);
+    socket.close();
+  }
+
   @Test
   public void connect_countsTheConnection_whenMetricsAreEnabled() throws Exception {
     MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
@@ -406,6 +438,7 @@ public class ConnectorTest {
             connectionInfoCacheFactory,
             new ConcurrentHashMap<>(),
             accessTokenSupplier,
+            instanceCredentialFactory,
             USER_AGENT,
             metricRecorders);
     connectors.add(connector);

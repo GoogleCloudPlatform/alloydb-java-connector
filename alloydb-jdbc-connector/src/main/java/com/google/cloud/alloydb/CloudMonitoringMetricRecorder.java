@@ -16,6 +16,7 @@
 
 package com.google.cloud.alloydb;
 
+import com.google.api.gax.core.CredentialsProvider;
 import com.google.cloud.monitoring.v3.MetricServiceSettings;
 import com.google.cloud.opentelemetry.metric.GoogleCloudMetricExporter;
 import com.google.cloud.opentelemetry.metric.MetricConfiguration;
@@ -69,6 +70,9 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
   static final String REFRESH_COUNT = "refresh_count";
 
   static final String CONNECTOR_TYPE = "java";
+
+  // Built-in metrics are only supported in the default universe.
+  static final String DEFAULT_UNIVERSE_DOMAIN = "googleapis.com";
 
   // The meter the OpenTelemetry SDK records its own telemetry on, such as
   // otel.sdk.metric_reader.collection.duration. The SDK records it into every SdkMeterProvider
@@ -242,7 +246,9 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
    * share one exporter across every instance in a project rather than building one per instance.
    * The returned exporter is safe for concurrent use by several readers.
    */
-  static MetricExporter newExporter(String projectId) throws IOException {
+  static MetricExporter newExporter(
+      String projectId, CredentialsProvider credentialsProvider, String quotaProject)
+      throws IOException {
     MonitoredResourceDescription monitoredResourceDescription =
         new MonitoredResourceDescription(
             MONITORED_RESOURCE,
@@ -250,12 +256,7 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
                 Arrays.asList(PROJECT_ID, LOCATION, CLUSTER_ID, INSTANCE_ID, CLIENT_UID)));
 
     MetricServiceSettings metricServiceSettings =
-        MetricServiceSettings.newBuilder()
-            .setTransportChannelProvider(
-                MetricServiceSettings.defaultGrpcTransportProviderBuilder()
-                    .setMaxInboundMetadataSize(MAX_INBOUND_METADATA_SIZE)
-                    .build())
-            .build();
+        newMetricServiceSettings(credentialsProvider, quotaProject);
 
     MetricConfiguration configuration =
         MetricConfiguration.builder()
@@ -269,6 +270,29 @@ class CloudMonitoringMetricRecorder implements MetricRecorder {
             .build();
 
     return GoogleCloudMetricExporter.createWithConfiguration(configuration);
+  }
+
+  /**
+   * Builds the Cloud Monitoring client settings. The client authenticates with the connector's
+   * configured credentials rather than Application Default Credentials, and targets the default
+   * universe explicitly so that the GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable cannot
+   * redirect it. Callers must only build an exporter when the connector targets the default
+   * universe. Visible for testing.
+   */
+  static MetricServiceSettings newMetricServiceSettings(
+      CredentialsProvider credentialsProvider, String quotaProject) throws IOException {
+    MetricServiceSettings.Builder builder =
+        MetricServiceSettings.newBuilder()
+            .setCredentialsProvider(credentialsProvider)
+            .setUniverseDomain(DEFAULT_UNIVERSE_DOMAIN)
+            .setTransportChannelProvider(
+                MetricServiceSettings.defaultGrpcTransportProviderBuilder()
+                    .setMaxInboundMetadataSize(MAX_INBOUND_METADATA_SIZE)
+                    .build());
+    if (quotaProject != null) {
+      builder.setQuotaProjectId(quotaProject);
+    }
+    return builder.build();
   }
 
   /**
