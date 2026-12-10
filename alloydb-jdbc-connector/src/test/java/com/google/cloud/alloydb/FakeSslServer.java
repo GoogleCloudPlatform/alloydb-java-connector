@@ -38,6 +38,7 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
@@ -59,6 +60,9 @@ class FakeSslServer {
   private String message;
   private Thread thread;
   private volatile MetadataExchangeResponse metadataExchangeResponse = OK_RESPONSE;
+  private volatile byte[] rawMetadataExchangeResponse;
+  private volatile boolean pipelineMessage;
+  private volatile CountDownLatch clientClosed = new CountDownLatch(1);
 
   FakeSslServer(String message) {
     this.message = message;
@@ -73,9 +77,34 @@ class FakeSslServer {
             .build();
   }
 
+  /**
+   * Makes every subsequent metadata exchange answer with the given bytes in place of a framed
+   * response, then wait for the client to close the connection. {@link #awaitClientClose} reports
+   * whether it did.
+   */
+  void respondToMetadataExchangeWith(byte[] rawResponse) {
+    this.clientClosed = new CountDownLatch(1);
+    this.rawMetadataExchangeResponse = rawResponse;
+  }
+
+  /** Whether the client closed a connection given a raw response within the timeout. */
+  boolean awaitClientClose(long timeout, TimeUnit unit) throws InterruptedException {
+    return clientClosed.await(timeout, unit);
+  }
+
+  /**
+   * Makes the server send its message in the same write as the metadata exchange response, so the
+   * two arrive together, as pipelined database protocol bytes would.
+   */
+  void pipelineMessage() {
+    this.pipelineMessage = true;
+  }
+
   /** Restores the default behavior of accepting every metadata exchange. */
   void succeedMetadataExchange() {
     this.metadataExchangeResponse = OK_RESPONSE;
+    this.rawMetadataExchangeResponse = null;
+    this.pipelineMessage = false;
   }
 
   int start(final String ip) throws InterruptedException {
@@ -152,11 +181,28 @@ class FakeSslServer {
     int reqSize = in.readInt();
     byte[] reqData = new byte[reqSize];
     in.readFully(reqData);
-    MetadataExchangeResponse response = metadataExchangeResponse;
     DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+
+    byte[] rawResponse = rawMetadataExchangeResponse;
+    if (rawResponse != null) {
+      CountDownLatch closed = clientClosed;
+      out.write(rawResponse);
+      out.flush();
+      // The client should reject the response and close the connection, which reads here as the
+      // end of the stream. A client that leaks the socket leaves this read waiting instead.
+      while (in.read() != -1) {
+        // Discard anything else the client sends.
+      }
+      closed.countDown();
+      return;
+    }
+
+    MetadataExchangeResponse response = metadataExchangeResponse;
     out.writeInt(response.getSerializedSize());
     out.write(response.toByteArray());
-    out.flush();
+    if (!pipelineMessage) {
+      out.flush();
+    }
 
     // Send message to the client.
     out.write(message.getBytes(UTF_8));

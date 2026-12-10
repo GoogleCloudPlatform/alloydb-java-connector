@@ -19,6 +19,13 @@ package com.google.cloud.alloydb;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.google.cloud.alloydb.connectors.v1.MetadataExchangeResponse;
+import com.google.cloud.alloydb.connectors.v1.MetadataExchangeResponse.ResponseCode;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
 import java.security.Provider;
 import org.junit.Test;
 
@@ -220,6 +227,95 @@ public class ConnectionSocketTest {
     for (String version : new String[] {"", "garbage", "1.8.0_462", "21-ea"}) {
       assertThat(ConnectionSocket.parseJreVersion(version)).isLessThan(27);
     }
+  }
+
+  @Test
+  public void readMetadataExchangeResponse_readsAValidResponse() throws IOException {
+    byte[] body =
+        MetadataExchangeResponse.newBuilder()
+            .setResponseCode(ResponseCode.OK)
+            .build()
+            .toByteArray();
+
+    byte[] response = read(frame(body.length, body));
+
+    assertThat(MetadataExchangeResponse.parseFrom(response).getResponseCode())
+        .isEqualTo(ResponseCode.OK);
+  }
+
+  @Test
+  public void readMetadataExchangeResponse_acceptsTheLargestAllowedResponse() throws IOException {
+    byte[] body = new byte[ConnectionSocket.MAX_METADATA_EXCHANGE_RESPONSE_SIZE];
+
+    byte[] response = read(frame(body.length, body));
+
+    assertThat(response).hasLength(ConnectionSocket.MAX_METADATA_EXCHANGE_RESPONSE_SIZE);
+  }
+
+  /** A length of 2^31 or more is negative as a Java int, and must not reach the allocation. */
+  @Test
+  public void readMetadataExchangeResponse_rejectsANegativeLength() throws IOException {
+    byte[] frame = frame(0xffffffff, new byte[0]);
+
+    MetadataExchangeException ex = assertThrows(MetadataExchangeException.class, () -> read(frame));
+
+    assertThat(ex).hasMessageThat().contains("4294967295");
+  }
+
+  /** An unbounded length would let a server force an allocation of up to 2 GiB. */
+  @Test
+  public void readMetadataExchangeResponse_rejectsAnOversizedLength() throws IOException {
+    for (int length :
+        new int[] {ConnectionSocket.MAX_METADATA_EXCHANGE_RESPONSE_SIZE + 1, Integer.MAX_VALUE}) {
+      byte[] frame = frame(length, new byte[0]);
+
+      MetadataExchangeException ex =
+          assertThrows(MetadataExchangeException.class, () -> read(frame));
+
+      assertThat(ex).hasMessageThat().contains(String.valueOf(length));
+    }
+  }
+
+  @Test
+  public void readMetadataExchangeResponse_rejectsAnEmptyResponse() throws IOException {
+    byte[] frame = frame(0, new byte[0]);
+
+    assertThrows(MetadataExchangeException.class, () -> read(frame));
+  }
+
+  @Test
+  public void readMetadataExchangeResponse_failsOnATruncatedResponse() throws IOException {
+    byte[] frame = frame(16, new byte[] {0x08, 0x01});
+
+    assertThrows(EOFException.class, () -> read(frame));
+  }
+
+  /** Bytes after the response belong to the database protocol, so they must be left unread. */
+  @Test
+  public void readMetadataExchangeResponse_doesNotReadPastTheResponse() throws IOException {
+    byte[] body = new byte[] {0x08, 0x01};
+    byte[] trailing = new byte[] {'R', 0, 0, 0, 8};
+    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+    buf.write(frame(body.length, body));
+    buf.write(trailing);
+    ByteArrayInputStream in = new ByteArrayInputStream(buf.toByteArray());
+
+    assertThat(ConnectionSocket.readMetadataExchangeResponse(in)).isEqualTo(body);
+
+    assertThat(in.available()).isEqualTo(trailing.length);
+  }
+
+  /** Builds a metadata exchange frame: a 4-byte big-endian length, then the body. */
+  private static byte[] frame(int length, byte[] body) throws IOException {
+    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+    DataOutputStream out = new DataOutputStream(buf);
+    out.writeInt(length);
+    out.write(body);
+    return buf.toByteArray();
+  }
+
+  private static byte[] read(byte[] frame) throws IOException {
+    return ConnectionSocket.readMetadataExchangeResponse(new ByteArrayInputStream(frame));
   }
 
   // --- JCA Provider stubs ---

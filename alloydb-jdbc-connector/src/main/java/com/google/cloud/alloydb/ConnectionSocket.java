@@ -20,11 +20,11 @@ import com.google.cloud.alloydb.connectors.v1.MetadataExchangeRequest;
 import com.google.cloud.alloydb.connectors.v1.MetadataExchangeResponse;
 import com.google.cloud.alloydb.connectors.v1.MetadataExchangeResponse.ResponseCode;
 import com.google.common.annotations.VisibleForTesting;
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.security.GeneralSecurityException;
@@ -71,6 +71,10 @@ class ConnectionSocket {
   private static final String ROOT_CA_CERT = "rootCaCert";
   private static final String CLIENT_CERT = "clientCert";
   private static final int IO_TIMEOUT_MS = 30000;
+  // The largest metadata exchange response accepted from the server. A real response is a few
+  // bytes, so this bounds the allocation a misbehaving server can force. It matches the other
+  // AlloyDB connectors.
+  @VisibleForTesting static final int MAX_METADATA_EXCHANGE_RESPONSE_SIZE = 16 * 1024;
   private static final int SERVER_SIDE_PROXY_PORT = 5433;
 
   // Guards the one-time log line announcing which JSSE provider serves AlloyDB connections.
@@ -110,6 +114,18 @@ class ConnectionSocket {
             connectionInfo.getCertificateChain(),
             this.clientConnectorKeyPair.getPrivate());
 
+    // The caller only receives the socket on success, so close it on any failure to avoid leaking
+    // it.
+    try {
+      connectSocket(socket);
+    } catch (Throwable t) {
+      closeQuietly(socket);
+      throw t;
+    }
+    return socket;
+  }
+
+  private void connectSocket(SSLSocket socket) throws IOException {
     String address;
     switch (connectionConfig.getIpType()) {
       case PUBLIC:
@@ -158,8 +174,6 @@ class ConnectionSocket {
     metadataExchange(socket);
 
     logger.debug(String.format("[%s] Connected to instance successfully.", address));
-
-    return socket;
   }
 
   // There is no standard JSSE API for the key exchange group that was negotiated -- see
@@ -544,10 +558,7 @@ class ConnectionSocket {
     socket.setSoTimeout(IO_TIMEOUT_MS);
 
     // Read data from the server.
-    DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
-    int respSize = in.readInt();
-    byte[] respData = new byte[respSize];
-    in.readFully(respData);
+    byte[] respData = readMetadataExchangeResponse(socket.getInputStream());
 
     // Clear the timeout.
     socket.setSoTimeout(0);
@@ -563,5 +574,41 @@ class ConnectionSocket {
     }
 
     logger.debug("Metadata exchange completed successfully.");
+  }
+
+  /**
+   * Reads one length-prefixed metadata exchange response and returns its body.
+   *
+   * <p>The length comes from the server, so it is checked before anything is allocated. The stream
+   * is read directly rather than through a buffer, so that no database protocol bytes sent after
+   * the response are consumed here and lost to the caller.
+   *
+   * @throws MetadataExchangeException when the length is not between 1 and {@link
+   *     #MAX_METADATA_EXCHANGE_RESPONSE_SIZE} bytes.
+   * @throws java.io.EOFException when the stream ends before the whole response has been read.
+   */
+  @VisibleForTesting
+  static byte[] readMetadataExchangeResponse(InputStream inputStream) throws IOException {
+    DataInputStream in = new DataInputStream(inputStream);
+    // The length is sent as an unsigned 32-bit integer. readInt is signed, so a length of 2^31 or
+    // more reads as negative and is rejected along with zero.
+    int respSize = in.readInt();
+    if (respSize <= 0 || respSize > MAX_METADATA_EXCHANGE_RESPONSE_SIZE) {
+      throw new MetadataExchangeException(
+          String.format(
+              "Metadata exchange response size %d is invalid: expected between 1 and %d bytes.",
+              Integer.toUnsignedLong(respSize), MAX_METADATA_EXCHANGE_RESPONSE_SIZE));
+    }
+    byte[] respData = new byte[respSize];
+    in.readFully(respData);
+    return respData;
+  }
+
+  private static void closeQuietly(Socket socket) {
+    try {
+      socket.close();
+    } catch (IOException e) {
+      logger.debug("Failed to close the socket after a failed connection.", e);
+    }
   }
 }

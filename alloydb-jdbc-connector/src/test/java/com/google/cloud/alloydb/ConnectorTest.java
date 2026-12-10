@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -95,6 +96,52 @@ public class ConnectorTest {
 
     Socket socket = connector.connect(config);
 
+    assertThat(readLine(socket)).isEqualTo(SERVER_MESSAGE);
+  }
+
+  /**
+   * A server that answers the metadata exchange with an unusable length gets an error rather than
+   * an allocation sized by that length, and the connection is closed rather than leaked.
+   */
+  @Test
+  public void connect_closesTheSocket_whenTheMetadataExchangeResponseSizeIsInvalid()
+      throws Exception {
+    byte[][] headers = {
+      {(byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff}, // Negative as a Java int.
+      {0x7f, (byte) 0xff, (byte) 0xff, (byte) 0xff}, // 2 GiB.
+      {0x00, 0x00, 0x40, 0x01}, // One byte over the 16 KiB limit.
+    };
+    for (byte[] header : headers) {
+      sslServer.respondToMetadataExchangeWith(header);
+      MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+      ConnectionConfig config = newTelemetryDisabledConfig();
+      StubConnectionInfoCache stubConnectionInfoCache = newStubConnectionInfoCache("127.0.0.1");
+      Connector connector =
+          newConnector(
+              config.getConnectorConfig(),
+              mock,
+              new StubConnectionInfoCacheFactory(stubConnectionInfoCache));
+
+      MetadataExchangeException ex =
+          assertThrows(MetadataExchangeException.class, () -> connector.connect(config));
+
+      assertThat(ex).hasMessageThat().contains("Metadata exchange response size");
+      assertThat(sslServer.awaitClientClose(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(stubConnectionInfoCache.hasForceRefreshed()).isTrue();
+    }
+  }
+
+  @Test
+  public void connect_preservesBytesSentWithTheMetadataExchangeResponse() throws IOException {
+    sslServer.pipelineMessage();
+    MockAlloyDBAdminGrpc mock = new MockAlloyDBAdminGrpc("127.0.0.1", IpType.PRIVATE);
+    ConnectionConfig config = newTelemetryDisabledConfig();
+    Connector connector = newConnector(config.getConnectorConfig(), mock);
+
+    Socket socket = connector.connect(config);
+
+    // Database protocol bytes that arrive with the response belong to the caller, so reading the
+    // response must not consume them.
     assertThat(readLine(socket)).isEqualTo(SERVER_MESSAGE);
   }
 
