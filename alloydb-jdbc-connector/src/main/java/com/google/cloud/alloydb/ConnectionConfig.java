@@ -140,7 +140,8 @@ class ConnectionConfig {
     final String instanceNameStr = props.getProperty(ALLOYDB_INSTANCE_NAME, "");
     Preconditions.checkArgument(
         InstanceName.isParsableFrom(instanceNameStr),
-        "'%s' must have format: projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>",
+        "'%s' must have format:"
+            + " projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>",
         ALLOYDB_INSTANCE_NAME);
   }
 
