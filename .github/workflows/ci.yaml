@@ -24,8 +24,10 @@ on:
     - cron: '0 2 * * *'
 name: ci
 
-# Declare default permissions as read only.
-permissions: read-all
+# Grant jobs read access to the repository contents by default. Jobs that
+# need more declare their own permissions.
+permissions:
+  contents: read
 
 jobs:
   units:
