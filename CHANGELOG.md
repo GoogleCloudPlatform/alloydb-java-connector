@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.5.0](https://github.com/GoogleCloudPlatform/alloydb-java-connector/compare/v1.4.1...v1.5.0) (2026-12-10)
+
+
+### Features
+
+* add post-quantum cryptography session encryption ([#724](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/724)) ([3db2aa4](https://github.com/GoogleCloudPlatform/alloydb-java-connector/commit/3db2aa4b14fc672d4d2be18dd5c19fdab6c73b7c))
+* enable built-in metrics by default ([#755](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/755)) ([2f3ed55](https://github.com/GoogleCloudPlatform/alloydb-java-connector/commit/2f3ed55148d9bcf34e9ca6b25ecc354460ab2cfa)), refs [#632](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/632)
+
+
+### Bug Fixes
+
+* avoid Credentials.toString() in exception messages ([#780](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/780)) ([b883dae](https://github.com/GoogleCloudPlatform/alloydb-java-connector/commit/b883dae10d493c12cc04f7d732f333df3f06207e))
+* bound metadata exchange response size and close the socket on failure ([#792](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/792)) ([8869c98](https://github.com/GoogleCloudPlatform/alloydb-java-connector/commit/8869c980ad3a84d5cddb6f6791b39e99482509c9))
+* disable built-in telemetry outside the default universe ([#791](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/791)) ([5e75aba](https://github.com/GoogleCloudPlatform/alloydb-java-connector/commit/5e75aba164354bba353980fc5fff32c76cd13242))
+
+
+### Dependencies
+
+* don't upgrade the metrics exporter ([#773](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/773)) ([a5d62a5](https://github.com/GoogleCloudPlatform/alloydb-java-connector/commit/a5d62a5c53410dc7dd20d74715abd4ff2c38a426))
+* pin google-http-client to 2.2.1 ([#793](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/793)) ([7160ff0](https://github.com/GoogleCloudPlatform/alloydb-java-connector/commit/7160ff0d85d25428005f6a82e43ee8044eb4ec47))
+* Update Non-major dependencies ([#776](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/776)) ([1829c02](https://github.com/GoogleCloudPlatform/alloydb-java-connector/commit/1829c02842e41b198d329a9fca5e40b53b0cbcd6))
+
 ## [1.4.1](https://github.com/GoogleCloudPlatform/alloydb-java-connector/compare/v1.4.0...v1.4.1) (2026-11-10)
 
 
