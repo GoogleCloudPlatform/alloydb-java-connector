@@ -67,6 +67,17 @@
 
   <dependencyManagement>
     <dependencies>
+      <!-- Import before google-cloud-shared-dependencies so that this version
+           takes precedence. google-http-client 2.2.1 fixes credential leaks on
+           redirects. Remove once google-cloud-shared-dependencies includes
+           2.2.1 or later. -->
+      <dependency>
+        <groupId>com.google.http-client</groupId>
+        <artifactId>google-http-client-bom</artifactId>
+        <version>2.2.1</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
       <dependency>
         <groupId>com.google.cloud</groupId>
         <artifactId>google-cloud-shared-dependencies</artifactId>
