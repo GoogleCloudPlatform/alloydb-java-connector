@@ -363,7 +363,6 @@ public class ITConnectorTest {
                 connectionInfoCacheFactory,
                 instances,
                 accessTokenSupplier,
-                credentialFactory,
                 USER_AGENT));
   }
 }
