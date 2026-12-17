@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.1](https://github.com/GoogleCloudPlatform/alloydb-java-connector/compare/v1.5.0...v1.5.1) (2026-12-17)
+
+
+### Dependencies
+
+* update google-cloud-shared-dependencies to 3.75.0 ([#796](https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/796)) ([0c7772f](https://github.com/GoogleCloudPlatform/alloydb-java-connector/commit/0c7772f214299d15f5b5251df913c5f661f746c1))
+
 ## [1.5.0](https://github.com/GoogleCloudPlatform/alloydb-java-connector/compare/v1.4.1...v1.5.0) (2026-12-10)
 
 
