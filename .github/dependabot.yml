@@ -1,14 +1,65 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 version: 2
 updates:
-  - package-ecosystem: "maven"
-    directory: "/"
+  - package-ecosystem: maven
+    # Covers the parent pom and the alloydb-jdbc-connector module.
+    directory: /
     schedule:
-      interval: "daily"
-    # Disable version updates for Maven dependencies
-    open-pull-requests-limit: 0
-  - package-ecosystem: "pip"
-    directory: "/"
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: deps
+    ignore:
+      # logback 1.4+ requires Java 11, and the connector still supports Java 8.
+      - dependency-name: ch.qos.logback:logback-classic
+      # exporter-metrics is deprecated (0.37.0+) and its OTLP replacement
+      # doesn't support built-in service metrics. Hold at 0.36.0 until we
+      # replace it. See
+      # https://github.com/GoogleCloudPlatform/alloydb-java-connector/issues/771
+      - dependency-name: com.google.cloud.opentelemetry:exporter-metrics
+      - dependency-name: com.google.cloud.opentelemetry:shared-resourcemapping
+    groups:
+      non-major:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: maven
+    directory: /samples
     schedule:
-      interval: "daily"
-    # Disable version updates for pip dependencies
-    open-pull-requests-limit: 0
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: deps
+    ignore:
+      # release-please manages the connector version in the samples.
+      - dependency-name: com.google.cloud:alloydb-jdbc-connector
+    groups:
+      samples:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      github-actions:
+        patterns: ["*"]
