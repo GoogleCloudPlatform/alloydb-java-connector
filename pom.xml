@@ -62,7 +62,7 @@
     <error-prone.version>2.53.0</error-prone.version>
     <error-prone-annotations.version>2.53.0</error-prone-annotations.version>
     <bouncycastle.version>1.87</bouncycastle.version>
-    <conscrypt.version>2.8.0</conscrypt.version>
+    <conscrypt.version>2.10.0</conscrypt.version>
   </properties>
 
   <dependencyManagement>
