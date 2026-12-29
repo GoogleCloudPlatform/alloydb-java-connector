@@ -18,9 +18,9 @@ updates:
     # Covers the parent pom and the alloydb-jdbc-connector module.
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
     cooldown:
-      default-days: 7
+      default-days: 0 # zizmor: ignore[dependabot-cooldown]
     commit-message:
       prefix: deps
     ignore:
@@ -40,9 +40,9 @@ updates:
   - package-ecosystem: maven
     directory: /samples
     schedule:
-      interval: weekly
+      interval: daily
     cooldown:
-      default-days: 7
+      default-days: 0 # zizmor: ignore[dependabot-cooldown]
     commit-message:
       prefix: deps
     ignore:
@@ -55,9 +55,9 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
     cooldown:
-      default-days: 7
+      default-days: 0 # zizmor: ignore[dependabot-cooldown]
     commit-message:
       prefix: chore(deps)
     groups:
