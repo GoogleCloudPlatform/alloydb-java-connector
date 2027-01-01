@@ -103,7 +103,7 @@ public class ConnectionConfigTest {
 
     ConnectionConfig config = ConnectionConfig.fromConnectionProperties(props);
 
-    // Post-quantum key exchange before JDK 27 is opt in: the default never leaves the JRE.
+    // Selecting a different TLS provider is opt-in on every JRE.
     assertThat(config.getTlsProvider()).isEqualTo(TlsProvider.JDK);
   }
 

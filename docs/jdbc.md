@@ -293,9 +293,9 @@ config.addDataSourceProperty("alloydbIpType", "PUBLIC");
 ### Post-Quantum Cryptography (PQC)
 
 The Java Connector supports hybrid Post-Quantum Cryptography (PQC) key exchange
-protocols for TLS 1.3. Negotiation is automatic on JDK 27+ (via JEP 527). From
-Java 8 through JDK 26 it takes one step: point the connector at Conscrypt, a
-JSSE provider that is already a connector dependency, with the
+protocols for TLS 1.3. Negotiation is automatic on JDK 25 starting with 25.0.5
+and on JDK 27 and later (JEP 527). On other releases, including JDK 26, select
+Conscrypt, a JSSE provider that is already a connector dependency, with the
 `alloydbTlsProvider` connection property. There is nothing to add to your build
 and no provider to register.
 
@@ -308,7 +308,7 @@ The property accepts:
 | Value | Behavior |
 | --- | --- |
 | `JDK` (default) | Always use the JRE's default JSSE provider. |
-| `AUTO` | Use post-quantum key exchange wherever available: the JRE itself on JDK 27+, else Conscrypt where it loads. |
+| `AUTO` | Use the JRE where it supports ML-KEM, otherwise Conscrypt where it loads. |
 | `CONSCRYPT` | Require Conscrypt, failing the connection rather than falling back. |
 
 Under `JDK` and `AUTO`, connections still succeed using classical cryptography
