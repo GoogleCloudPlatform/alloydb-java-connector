@@ -32,8 +32,8 @@ This library provides a [socket factory][socket-factory] for use with the
    as a socket factory
 
 For information on configuring a connection, see the [documentation][jdbc-doc].
-Post-quantum key exchange is automatic on JDK 27 and later. From Java 8 through
-JDK 26 it can be enabled with a single connection property; see the
+Post-quantum key exchange is automatic on JDK 25 starting with 25.0.5 and on
+JDK 27 and later. For other releases, including JDK 26, see the
 [Post-Quantum Cryptography Guide][pqc-doc].
 
 If you're using Spring Boot, consider using the [Spring Boot AlloyDB starter][spring-boot].

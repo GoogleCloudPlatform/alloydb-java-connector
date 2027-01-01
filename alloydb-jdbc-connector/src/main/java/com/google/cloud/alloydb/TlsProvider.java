@@ -29,10 +29,9 @@ enum TlsProvider {
   /**
    * Get post-quantum key exchange wherever it is available, without specifying how.
    *
-   * <p>On JDK 27 and later this is the JRE's own provider, which negotiates ML-KEM natively; before
-   * that it is Conscrypt, where its native library loads. Conscrypt is not loaded at all on a JRE
-   * that needs no help, so this option stops substituting a TLS implementation on its own as
-   * runtimes move to JDK 27.
+   * <p>On JDK 25 starting with 25.0.5 and on JDK 27 and later, the JRE's own provider negotiates
+   * ML-KEM natively, so Conscrypt is never loaded. Other releases, including JDK 26, use Conscrypt
+   * where its native library loads.
    *
    * <p>Where neither can supply it -- an older JRE on a platform Conscrypt does not publish a
    * native library for -- the connection is served by the JRE's provider with a classical
@@ -43,8 +42,8 @@ enum TlsProvider {
   AUTO,
 
   /**
-   * Always use the JRE's default JSSE provider. This is the default. On JDK 27 and later it already
-   * negotiates post-quantum key exchange natively; before that it does not.
+   * Always use the JRE's default JSSE provider. This is the default even on versions without native
+   * support for post-quantum key exchange.
    */
   JDK,
 

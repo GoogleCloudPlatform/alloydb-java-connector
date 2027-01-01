@@ -84,9 +84,9 @@ class ConnectionSocket {
   private static final AtomicBoolean AUTO_FALLBACK_ANNOUNCED = new AtomicBoolean();
   private static final AtomicBoolean JRE_PQC_ANNOUNCED = new AtomicBoolean();
 
-  // The JDK that first negotiates ML-KEM in its own JSSE provider, via JEP 527.
-  private static final int FIRST_PQC_JRE = 27;
-  private static final int JRE_VERSION = jreVersion();
+  // java.specification.version omits the update number needed to identify the JDK 25 backport.
+  private static final String JRE_VERSION = System.getProperty("java.version", "");
+  private static final boolean JRE_SUPPORTS_PQC = jreSupportsPqc(JRE_VERSION);
 
   private final ConnectionInfo connectionInfo;
   private final ConnectionConfig connectionConfig;
@@ -236,12 +236,19 @@ class ConnectionSocket {
    */
   @VisibleForTesting
   static Provider selectProvider(TlsProvider tlsProvider) {
-    return selectProvider(tlsProvider, ConnectionSocket::conscryptProvider, JRE_VERSION);
+    return selectProvider(
+        tlsProvider, ConnectionSocket::conscryptProvider, JRE_VERSION, JRE_SUPPORTS_PQC);
   }
 
   @VisibleForTesting
-  static Provider selectProvider(TlsProvider tlsProvider, Provider conscrypt, int jreVersion) {
+  static Provider selectProvider(TlsProvider tlsProvider, Provider conscrypt, String jreVersion) {
     return selectProvider(tlsProvider, () -> conscrypt, jreVersion);
+  }
+
+  @VisibleForTesting
+  static Provider selectProvider(
+      TlsProvider tlsProvider, Supplier<Provider> conscryptSupplier, String jreVersion) {
+    return selectProvider(tlsProvider, conscryptSupplier, jreVersion, jreSupportsPqc(jreVersion));
   }
 
   /**
@@ -249,22 +256,19 @@ class ConnectionSocket {
    * library: nothing below calls {@code get()} until a connection is known to want it, so a {@code
    * JDK} connection -- or an {@code AUTO} one on a JRE that needs no help -- never loads it.
    */
-  @VisibleForTesting
-  static Provider selectProvider(
-      TlsProvider tlsProvider, Supplier<Provider> conscryptSupplier, int jreVersion) {
+  private static Provider selectProvider(
+      TlsProvider tlsProvider,
+      Supplier<Provider> conscryptSupplier,
+      String jreVersion,
+      boolean nativePqc) {
     if (tlsProvider == TlsProvider.JDK) {
       return null;
     }
 
-    // AUTO exists to fill the gap before JDK 27. On a JRE that negotiates ML-KEM itself (JEP 527)
-    // there is no gap, so do not substitute a different TLS stack to deliver what the JRE already
-    // delivers. CONSCRYPT is a deliberate choice rather than a gap to fill, and is honored on
-    // every version -- which is also what keeps it usable for testing Conscrypt on a new JRE.
-    if (tlsProvider == TlsProvider.AUTO && jreSupportsPqc(jreVersion)) {
-      // At INFO, not DEBUG: this is the only trace that the version assumption was made. A JRE
-      // reporting 27 or later that does not in fact negotiate ML-KEM -- one that ships JEP 527
-      // disabled, or backports the version without the feature -- gets neither Conscrypt nor
-      // post-quantum key exchange, and no handshake reports the group it settled on.
+    // AUTO only loads Conscrypt on JREs without native ML-KEM. An explicit request for
+    // CONSCRYPT is honored on every version.
+    if (tlsProvider == TlsProvider.AUTO && nativePqc) {
+      // Log the version assumption once. A vendor build could ship JEP 527 disabled.
       if (JRE_PQC_ANNOUNCED.compareAndSet(false, true)) {
         logger.info(
             "{} is set to {} and this JRE reports Java {}, which negotiates post-quantum key "
@@ -343,34 +347,30 @@ class ConnectionSocket {
    * <p>Decided by version because JSSE exposes no way to ask. {@code SSLParameters.getNamedGroups}
    * reports the groups that have been configured, not the ones a provider supports, and there is no
    * API for the negotiated group either -- see https://bugs.openjdk.org/browse/JDK-8388519. A JRE
-   * that backported JEP 527, or that ships it disabled, is therefore judged wrong here; {@code
-   * CONSCRYPT} and {@code JDK} both remain available to say so explicitly.
-   */
-  private static boolean jreSupportsPqc(int jreVersion) {
-    return jreVersion >= FIRST_PQC_JRE;
-  }
-
-  private static int jreVersion() {
-    return parseJreVersion(System.getProperty("java.specification.version", ""));
-  }
-
-  /**
-   * Parses a {@code java.specification.version} value into a major version: 8 for Java 8, where the
-   * property reads {@code 1.8}, and the number itself from Java 9 on.
+   * with a vendor-specific backport or with JEP 527 disabled can override this decision with {@code
+   * JDK} or {@code CONSCRYPT}.
    *
-   * <p>An unparseable value yields 0, which reads as a JRE without ML-KEM. That is the safe
-   * direction: {@code AUTO} then offers Conscrypt, so the outcome is post-quantum key exchange
-   * rather than silently skipping it, and the cost is loading a native library this JRE may not
-   * have needed.
+   * <p>Read java.version directly because Runtime.version() is unavailable on Java 8. An
+   * unrecognized version leaves Conscrypt eligible under AUTO.
    */
   @VisibleForTesting
-  static int parseJreVersion(String version) {
-    String major = version.startsWith("1.") ? version.substring(2) : version;
+  static boolean jreSupportsPqc(String version) {
+    // Ignore pre-release and build suffixes, e.g. 27-ea or 25.0.5+8-LTS.
+    String numbers = version.split("[-+]", 2)[0];
+    if (!numbers.matches("[0-9]+(\\.[0-9]+)*")) {
+      return false;
+    }
+    String[] parts = numbers.split("\\.", -1);
     try {
-      return Integer.parseInt(major);
+      int feature = Integer.parseInt(parts[0]);
+      // JEP 527 shipped in JDK 27 and was backported to 25.0.5, but not to JDK 26.
+      return feature >= 27
+          || (feature == 25
+              && parts.length >= 3
+              && parts[1].equals("0")
+              && Integer.parseInt(parts[2]) >= 5);
     } catch (NumberFormatException e) {
-      logger.debug("Could not parse java.specification.version '{}'.", version);
-      return 0;
+      return false;
     }
   }
 

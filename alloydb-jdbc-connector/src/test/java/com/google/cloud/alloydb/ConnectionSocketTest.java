@@ -17,6 +17,7 @@
 package com.google.cloud.alloydb;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 
 import com.google.cloud.alloydb.connectors.v1.MetadataExchangeResponse;
@@ -43,10 +44,10 @@ public class ConnectionSocketTest {
   private static final Provider UNAVAILABLE = null;
 
   /** A JRE whose own JSSE provider has no ML-KEM, so AUTO has a gap to fill. */
-  private static final int PRE_PQC_JRE = 21;
+  private static final String PRE_PQC_JRE = "21";
 
   /** A JRE that negotiates ML-KEM natively via JEP 527, so AUTO has no gap to fill. */
-  private static final int PQC_JRE = 27;
+  private static final String PQC_JRE = "27";
 
   @Test
   public void selectProvider_jdkUsesTheJreDefault() {
@@ -146,8 +147,8 @@ public class ConnectionSocketTest {
 
   /**
    * The gap-filling rule: AUTO exists to supply ML-KEM where the JRE cannot, so on a JRE that
-   * negotiates it natively (JEP 527, JDK 27) AUTO stays on the default provider rather than
-   * substituting a different TLS stack to deliver what the JRE already delivers.
+   * negotiates it natively (JEP 527) AUTO stays on the default provider rather than substituting a
+   * different TLS stack to deliver what the JRE already delivers.
    */
   @Test
   public void selectProvider_autoPrefersTheJreOnAJreWithItsOwnPqc() {
@@ -165,15 +166,17 @@ public class ConnectionSocketTest {
    */
   @Test
   public void selectProvider_autoDoesNotResolveConscryptOnAJreWithItsOwnPqc() {
-    Provider provider =
-        ConnectionSocket.selectProvider(
-            TlsProvider.AUTO,
-            () -> {
-              throw new AssertionError("Conscrypt must not be resolved on a JRE with its own PQC");
-            },
-            PQC_JRE);
+    for (String version : new String[] {"25.0.5.1", "27"}) {
+      Provider provider =
+          ConnectionSocket.selectProvider(
+              TlsProvider.AUTO,
+              () -> {
+                throw new AssertionError("Conscrypt must not be resolved on JDK " + version);
+              },
+              version);
 
-    assertThat(provider).isNull();
+      assertWithMessage(version).that(provider).isNull();
+    }
   }
 
   /**
@@ -198,34 +201,37 @@ public class ConnectionSocketTest {
     assertThat(provider).isNull();
   }
 
-  /** The boundary: the rule turns on exactly at the JDK that ships JEP 527, not before. */
   @Test
-  public void selectProvider_autoUsesConscryptOnTheVersionBeforePqcLandsInTheJre() {
+  public void selectProvider_autoKeepsConscryptOnEitherSideOfTheBackport() {
     Provider conscrypt = new StubSslProvider("Conscrypt");
-
-    assertThat(ConnectionSocket.selectProvider(TlsProvider.AUTO, conscrypt, 26))
-        .isSameInstanceAs(conscrypt);
-    assertThat(ConnectionSocket.selectProvider(TlsProvider.AUTO, conscrypt, 27)).isNull();
+    for (String version : new String[] {"25.0.4.1", "26.0.2.1"}) {
+      Provider provider = ConnectionSocket.selectProvider(TlsProvider.AUTO, conscrypt, version);
+      assertWithMessage(version).that(provider).isSameInstanceAs(conscrypt);
+    }
   }
 
-  /**
-   * Java 8 reports "1.8" rather than "8", and it is in the supported matrix, so the parse is
-   * covered directly rather than only through whichever JRE happens to run this suite.
-   */
   @Test
-  public void parseJreVersion_readsEveryShapeTheMatrixProduces() {
-    assertThat(ConnectionSocket.parseJreVersion("1.8")).isEqualTo(8);
-    assertThat(ConnectionSocket.parseJreVersion("11")).isEqualTo(11);
-    assertThat(ConnectionSocket.parseJreVersion("21")).isEqualTo(21);
-    assertThat(ConnectionSocket.parseJreVersion("25")).isEqualTo(25);
-    assertThat(ConnectionSocket.parseJreVersion("27")).isEqualTo(27);
+  public void jreSupportsPqc_recognizesJep527AndTheJdk25Backport() {
+    for (String version :
+        new String[] {"25.0.5", "25.0.5.1", "25.0.5+8-LTS", "25.0.10", "27", "27.0.1", "28-ea"}) {
+      assertWithMessage(version).that(ConnectionSocket.jreSupportsPqc(version)).isTrue();
+    }
+  }
+
+  @Test
+  public void jreSupportsPqc_excludesEarlierUpdatesAndJdk26() {
+    for (String version :
+        new String[] {"1.8.0_462", "11", "21", "24", "25", "25.0.4.1", "26", "26.0.2"}) {
+      assertWithMessage(version).that(ConnectionSocket.jreSupportsPqc(version)).isFalse();
+    }
   }
 
   /** An unreadable version must read as "no native ML-KEM", so that AUTO still offers Conscrypt. */
   @Test
-  public void parseJreVersion_unparseableReadsAsAJreWithoutPqc() {
-    for (String version : new String[] {"", "garbage", "1.8.0_462", "21-ea"}) {
-      assertThat(ConnectionSocket.parseJreVersion(version)).isLessThan(27);
+  public void jreSupportsPqc_unparseableLeavesConscryptEligible() {
+    for (String version :
+        new String[] {"", "garbage", "25.0", "25.0.x", "25.0.999999999999", "27.x"}) {
+      assertWithMessage(version).that(ConnectionSocket.jreSupportsPqc(version)).isFalse();
     }
   }
 
